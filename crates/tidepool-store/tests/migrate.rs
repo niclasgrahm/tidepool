@@ -413,6 +413,42 @@ fn a_background_build_catches_up_with_what_was_written_meanwhile() {
 }
 
 #[test]
+fn a_build_holds_the_segments_it_rewrote() {
+    // rewritten segments are found by the old one's address: were the old
+    // one freed, a segment frozen later could get its address and its rows
+    let v1 = version(None, files(&[NO_ORDER_CUSTOMER]));
+    let mut store = filled(&v1);
+    write(&mut store, "orders", &orders(17..19));
+    let started = publish(&mut store);
+    let orders_id = table(&started.model, "orders");
+    let chunks: Vec<_> = started
+        .table(orders_id)
+        .map(|t| t.segments.iter().map(|s| Arc::downgrade(&s.data)).collect())
+        .unwrap_or_default();
+    let migration = store.plan_migration(version(Some(&v1), files(&[])));
+    let rebuilt = build(&migration, &started, &AtomicU64::new(0));
+    drop(started);
+    // a seal replaces the chunks, and the store lets go of them
+    write(&mut store, "orders", &orders(19..40));
+    let now = publish(&mut store);
+    let kept = |c: &std::sync::Weak<_>| {
+        now.table(orders_id).is_some_and(|t| {
+            t.segments
+                .iter()
+                .any(|s| std::ptr::eq(Arc::as_ptr(&s.data), c.as_ptr()))
+        })
+    };
+    assert!(
+        chunks.iter().any(|c| !kept(c)),
+        "a chunk should be sealed away"
+    );
+    assert!(chunks.iter().all(|c| c.strong_count() > 0));
+    store.migrate(migration, rebuilt);
+    assert!(chunks.iter().all(|c| kept(c) || c.strong_count() == 0));
+    assert_eq!(rows(&publish(&mut store), "orders").len(), 40);
+}
+
+#[test]
 fn widened_and_converted_columns_keep_their_values() {
     let v1 = version(None, files(&[]));
     let mut store = filled(&v1);

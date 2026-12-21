@@ -31,7 +31,7 @@ use crate::batch::Batch;
 use crate::column::{ColumnBuilder, ColumnData, Raw, seal};
 use crate::dict::{DictSnapshot, DictValue, Dictionary, Key, NULL};
 use crate::migrate::{
-    DictPlan, Migration, ModelVersion, Old, Rebuilt, TablePlan, address, cast, convert_segment,
+    DictPlan, Migration, ModelVersion, Old, Rebuilt, TablePlan, cast, convert_segment,
     dict_storage, extend_dicts, keyed,
 };
 use crate::value::{Parsed, Storage, Value};
@@ -798,20 +798,17 @@ impl Store {
             if reshaped {
                 for i in 0..table.segments.len() {
                     let old = Arc::clone(&table.segments[i].data);
-                    let data = rebuilt
-                        .segments
-                        .remove(&(plan.id, address(&old)))
-                        .unwrap_or_else(|| {
-                            Arc::new(convert_segment(
-                                &old,
-                                plans,
-                                &table.layouts,
-                                &plan.layouts,
-                                &self.dicts,
-                                &mut rebuilt.dicts,
-                                generation,
-                            ))
-                        });
+                    let data = rebuilt.take(plan.id, &old).unwrap_or_else(|| {
+                        Arc::new(convert_segment(
+                            &old,
+                            plans,
+                            &table.layouts,
+                            &plan.layouts,
+                            &self.dicts,
+                            &mut rebuilt.dicts,
+                            generation,
+                        ))
+                    });
                     self.versions += 1;
                     let view = &mut table.segments[i];
                     view.data = data;
@@ -1060,16 +1057,42 @@ impl Store {
                 ColumnType::Date => (now - keep).div_euclid(86_400_000_000),
                 _ => now - keep,
             };
+            // a dictionary-encoded time (dates are, by default): whether each
+            // code's value is past the window, NULL's being neither
+            let past: Option<Vec<Option<bool>>> = table.layouts[column].dict.map(|id| {
+                let Some(dict) = self.dicts.get(&id) else {
+                    return Vec::new();
+                };
+                (0..=dict.len())
+                    .map(|code| match dict.get(code) {
+                        DictValue::Int(v) => Some(v < i128::from(cutoff)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let expired_whole = |s: &SegmentView| match &past {
+                None => s.data.columns[column]
+                    .range()
+                    .is_some_and(|(_, max)| max < cutoff),
+                // stops at the first row still in the window: soon, unless
+                // the segment is due
+                Some(past) => {
+                    let mut timed = false;
+                    (0..s.data.rows as usize).all(|row| {
+                        let Raw::Code(code) = s.data.columns[column].get(row) else {
+                            return false;
+                        };
+                        let past = past.get(code as usize).copied().flatten();
+                        timed |= past.is_some();
+                        past != Some(false)
+                    }) && timed
+                }
+            };
             let old: Vec<(u64, u32)> = table
                 .segments
                 .iter()
-                .filter(|s| s.data.sealed && table.layouts[column].dict.is_none())
-                .filter(|s| {
-                    s.data.columns[column]
-                        .range()
-                        .is_some_and(|(_, max)| max < cutoff)
-                })
-                .filter(|s| s.deletes.len() < u64::from(s.data.rows))
+                .filter(|s| s.data.sealed && s.deletes.len() < u64::from(s.data.rows))
+                .filter(|s| expired_whole(s))
                 .map(|s| (s.data.start, s.data.rows))
                 .collect();
             for (start, rows) in old {

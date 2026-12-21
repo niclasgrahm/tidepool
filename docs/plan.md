@@ -435,7 +435,7 @@ to a background job is a later optimisation.
 
 #### Epochs and snapshots
 
-- The writer applies batches to the tail and dirty state. The epoch ticker fires every `epoch_interval`. If anything changed, it publishes a new `Snapshot` (via `ArcSwap`) that contains, per table:
+- The writer applies batches to the tail and dirty state. The epoch ticker fires every `epoch_interval`. An overdue tick goes before the next batch, so a queue that never empties can't hold epochs, retention or the background fsync back. If anything changed, it publishes a new `Snapshot` (via `ArcSwap`) that contains, per table:
   - the `Arc` list of sealed segments with their delete-bitmap versions
   - the tail watermark
   - the tail delete bitmap
@@ -474,7 +474,7 @@ query:   ?wait=visible                (respond only after the rows' epoch is pub
 ### 4.6 Retention
 
 A background job runs per table that has `retention` and `event_time`:
-- **Sealed segments** whose `event_time` zone-map max is older than the retention window are dropped whole. Cheap: drop the file and remove the segment from the snapshot at the next epoch.
+- **Sealed segments** whose `event_time` zone-map max is older than the retention window are dropped whole. Cheap: drop the file and remove the segment from the snapshot at the next epoch. An `event_time` that is dictionary-encoded, as dates are by default, has no such max (its codes are in order of arrival): the segment's own codes are looked up instead, and it goes when all of them are past.
 - **Tail rows** are never dropped individually in v1.
 
 Dictionaries are not compacted in v1, so codes of expired values stay. Dictionary compaction (rebuild + remap at sealing time) is a later item.
