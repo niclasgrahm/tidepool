@@ -289,7 +289,9 @@ change to `auth`, `listen` or `agents` is class `security`
   selection, the worst case for a predicted branch), follows relationships
   through arrays indexed by foreign-key code (`scatter`/`follow`), tests
   dictionary conditions once per code, and uses dense group ids when every
-  dimension is a code. `COUNT(DISTINCT code)` sets bits in a group × code
+  dimension is a code. Otherwise groups are hashed keys, but looked up
+  once per *cell* of a morsel (`Cells`: a day of a month chart, say), not
+  per row. `COUNT(DISTINCT code)` sets bits in a group × code
   bitset: per thread when small, shared and bucketed by range when not, and
   with any dimension the counted key itself determines folded out
   (`Folded`). `prepare` returning `None` means "use the general path";

@@ -1723,6 +1723,32 @@ fn bucket(part: Part, micros: i64, memo: &mut hashbrown::HashMap<(Part, i64), i6
     }
 }
 
+/// Combinations of group parts one morsel may span to be numbered through a
+/// table; past it, every row looks its key up by hash.
+const CELLS: usize = 1 << 14;
+/// A cell whose group isn't known yet.
+const UNKNOWN: u32 = u32::MAX;
+
+/// One morsel's rows, numbered by group without hashing each: every
+/// dimension's values, less the smallest, make a small *cell* number, and
+/// only the first row of a cell looks its group up. Cells are finer than
+/// groups (a day each, for months), which costs a lookup per day, not a
+/// truncation per row.
+#[derive(Default)]
+struct Cells {
+    /// Per selected row.
+    of: Vec<u32>,
+    /// Group id by cell, or [`UNKNOWN`].
+    ids: Vec<u32>,
+    /// Values in whole units, for the dimension being numbered.
+    units: Vec<i64>,
+}
+
+/// `values` at `sel` in whole units of `U` (rounded down).
+fn whole<const U: i64>(values: &[i64], sel: &[u32], out: &mut Vec<i64>) {
+    out.extend(sel.iter().map(|r| values[*r as usize].div_euclid(U)));
+}
+
 /// What a plan reads related and derived values through, per read.
 pub(crate) type Inputs = (Vec<Option<Arc<Map>>>, Vec<Option<Arc<DerivedDict>>>);
 
@@ -1739,6 +1765,7 @@ pub(crate) struct Scratch {
     /// Per aggregate: distinct-count bits not set yet.
     pending: Vec<Pending>,
     memo: hashbrown::HashMap<(Part, i64), i64>,
+    cells: Cells,
     text: TextScratch,
 }
 
@@ -2129,35 +2156,30 @@ impl Prepared<'_> {
         // group ids
         let groups = &mut scratch.groups;
         groups.clear();
-        match &self.dense {
-            Some(spaces) => {
-                groups.resize(sel.len(), 0);
-                for ((read, _), space) in self.dims.iter().zip(spaces) {
-                    let Values::Codes(codes) = &values[*read] else {
-                        continue;
-                    };
-                    let space = u32::try_from(*space).unwrap_or(u32::MAX);
-                    for (g, r) in groups.iter_mut().zip(sel.iter()) {
-                        *g = *g * space + codes[*r as usize];
-                    }
+        if let Some(spaces) = &self.dense {
+            groups.resize(sel.len(), 0);
+            for ((read, _), space) in self.dims.iter().zip(spaces) {
+                let Values::Codes(codes) = &values[*read] else {
+                    continue;
+                };
+                let space = u32::try_from(*space).unwrap_or(u32::MAX);
+                for (g, r) in groups.iter_mut().zip(sel.iter()) {
+                    *g = *g * space + codes[*r as usize];
                 }
             }
-            None => {
+        } else {
+            let (cells, memo) = (&mut scratch.cells, &mut scratch.memo);
+            if self.cells(values, sel, cells) {
+                for (r, cell) in sel.iter().zip(&cells.of) {
+                    let id = &mut cells.ids[*cell as usize];
+                    if *id == UNKNOWN {
+                        *id = self.group(values, *r as usize, partial, memo);
+                    }
+                    groups.push(*id);
+                }
+            } else {
                 for r in sel.iter() {
-                    let key = self.key(values, *r as usize, &mut scratch.memo);
-                    let id = if let Some(id) = partial.lookup.get(&key) {
-                        *id
-                    } else {
-                        let id = u32::try_from(partial.keys.len()).unwrap_or(u32::MAX);
-                        partial.lookup.insert(key, id);
-                        partial.keys.push(key);
-                        partial.rows.push(0);
-                        for state in &mut partial.states {
-                            state.grow(partial.keys.len());
-                        }
-                        id
-                    };
-                    groups.push(id);
+                    groups.push(self.group(values, *r as usize, partial, memo));
                 }
             }
         }
@@ -2209,6 +2231,106 @@ impl Prepared<'_> {
                 _ => state.update(rows, groups, arg, ranks.as_deref(), weight),
             }
         }
+    }
+
+    /// Number the rows of `sel` by cell (see [`Cells`]), or `false` when
+    /// they span too many.
+    fn cells(&self, values: &[Values], sel: &[u32], cells: &mut Cells) -> bool {
+        cells.of.clear();
+        cells.of.resize(sel.len(), 0);
+        let mut count = 1usize;
+        for (read, part) in &self.dims {
+            let span = match &values[*read] {
+                Values::Codes(codes) => {
+                    let (min, max) = sel.iter().fold((u32::MAX, 0), |(min, max), r| {
+                        let code = codes[*r as usize];
+                        (min.min(code), max.max(code))
+                    });
+                    let span = max.saturating_sub(min) as usize + 1;
+                    if count.saturating_mul(span) > CELLS {
+                        return false;
+                    }
+                    let wide = u32::try_from(span).unwrap_or(u32::MAX);
+                    for (cell, r) in cells.of.iter_mut().zip(sel) {
+                        *cell = *cell * wide + (codes[*r as usize] - min);
+                    }
+                    span
+                }
+                Values::Ints(v, nulls) => {
+                    let units = &mut cells.units;
+                    units.clear();
+                    // rows of one unit are always of one group
+                    let date = self.reads[*read].layout.column_type == ColumnType::Date;
+                    match part {
+                        None => whole::<1>(v, sel, units),
+                        Some(part) if part.is_calendar() && date => whole::<1>(v, sel, units),
+                        Some(part) if part.is_calendar() => whole::<DAY>(v, sel, units),
+                        Some(Part::Hour) => whole::<{ DAY / 24 }>(v, sel, units),
+                        Some(Part::Minute) => whole::<{ DAY / 1440 }>(v, sel, units),
+                        Some(_) => return false,
+                    }
+                    let (min, max) =
+                        units
+                            .iter()
+                            .zip(sel)
+                            .fold((i64::MAX, i64::MIN), |(min, max), (u, r)| {
+                                if nulls[*r as usize] {
+                                    (min, max)
+                                } else {
+                                    (min.min(*u), max.max(*u))
+                                }
+                            });
+                    // NULL is cell 0, the smallest value 1
+                    let span = if min > max {
+                        Some(1)
+                    } else {
+                        max.checked_sub(min)
+                            .and_then(|s| usize::try_from(s).ok())
+                            .and_then(|s| s.checked_add(2))
+                    };
+                    let Some(span) = span.filter(|s| count.saturating_mul(*s) <= CELLS) else {
+                        return false;
+                    };
+                    let wide = u32::try_from(span).unwrap_or(u32::MAX);
+                    for ((cell, u), r) in cells.of.iter_mut().zip(units.iter()).zip(sel) {
+                        let part = if nulls[*r as usize] {
+                            0
+                        } else {
+                            u32::try_from(u - min + 1).unwrap_or(0)
+                        };
+                        *cell = *cell * wide + part;
+                    }
+                    span
+                }
+                Values::Floats(..) => return false,
+            };
+            count *= span;
+        }
+        cells.ids.clear();
+        cells.ids.resize(count, UNKNOWN);
+        true
+    }
+
+    /// The group row `row` falls in (sparse groups), added when it's new.
+    fn group(
+        &self,
+        values: &[Values],
+        row: usize,
+        partial: &mut Partial,
+        memo: &mut hashbrown::HashMap<(Part, i64), i64>,
+    ) -> u32 {
+        let key = self.key(values, row, memo);
+        if let Some(id) = partial.lookup.get(&key) {
+            return *id;
+        }
+        let id = u32::try_from(partial.keys.len()).unwrap_or(u32::MAX);
+        partial.lookup.insert(key, id);
+        partial.keys.push(key);
+        partial.rows.push(0);
+        for state in &mut partial.states {
+            state.grow(partial.keys.len());
+        }
+        id
     }
 
     /// The group key of row `row` (sparse groups).
@@ -2760,6 +2882,7 @@ impl Prepared<'_> {
 mod tests {
     use super::*;
     use tidepool_config::ConfigSet;
+    use tidepool_config::ossie::TimeGrain;
     use tidepool_model::{Catalog, compile};
     use tidepool_store::batch::{Shape, json_array};
     use tidepool_store::{Op, Store};
@@ -2915,6 +3038,92 @@ metrics:
         );
         assert_eq!(skips, [(0, 0), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0)]);
         assert_eq!(answer, Scalar::Int(i64::try_from(MORSEL).unwrap_or(0)));
+    }
+
+    /// Rows of one cell are of one group, whatever the dimensions, and a
+    /// morsel spanning too much isn't numbered.
+    #[test]
+    fn rows_of_a_cell_share_their_group() {
+        let snapshot = snapshot();
+        let Some(events) = snapshot.model.table_named("events") else {
+            panic!("no table events");
+        };
+        let dim = |field: &str, grain| crate::Dim {
+            field: tidepool_model::ir::FieldRef {
+                table: events.id,
+                field: field.to_string(),
+            },
+            grain,
+            level: None,
+        };
+        // `at` is -90 min, NULL, 0, 59 min, 60 min, 40 days on; `n` 7 or 9
+        let minute = DAY / 1440;
+        let at = Values::Ints(
+            vec![-90 * minute, 5, 0, 59 * minute, 60 * minute, 40 * DAY],
+            vec![false, true, false, false, false, false],
+        );
+        let n = Values::Ints(vec![7, 7, 9, 9, 9, 9], vec![false; 6]);
+        let far = Values::Ints(vec![i64::MIN, 0, 0, 0, 0, i64::MAX], vec![false; 6]);
+        let sel = [0, 1, 2, 3, 4, 5];
+        for (grain, distinct, expected) in [
+            (TimeGrain::Minute, 6, false),
+            (TimeGrain::Hour, 5, true),
+            (TimeGrain::Day, 4, true),
+            (TimeGrain::Month, 4, true),
+            (TimeGrain::Year, 3, true),
+        ] {
+            let query = crate::Query {
+                metrics: vec![snapshot.model.metrics[0].id],
+                dimensions: vec![dim("at", Some(grain)), dim("n", None)],
+                ..crate::Query::default()
+            };
+            let plan = match crate::plan::plan(&snapshot.model, &query, &|_, s| Ok(s.clone())) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{e}"),
+            };
+            let Some(prepared) = prepare(&snapshot.model, &snapshot, &plan.anchors[0], None) else {
+                panic!("the fast path should take {grain:?}");
+            };
+            // values by read, as a scan has them
+            let values = |second: &Values| -> Vec<Values> {
+                let mut out: Vec<Values> = prepared
+                    .reads
+                    .iter()
+                    .map(|r| Values::empty(r.kind))
+                    .collect();
+                for ((read, _), from) in prepared.dims.iter().zip([&at, second]) {
+                    if let Values::Ints(v, nulls) = from {
+                        out[*read] = Values::Ints(v.clone(), nulls.clone());
+                    }
+                }
+                out
+            };
+            let mut cells = Cells::default();
+            assert!(!prepared.cells(&values(&far), &sel, &mut cells));
+            let values = values(&n);
+            assert_eq!(
+                prepared.cells(&values, &sel, &mut cells),
+                expected,
+                "{grain:?}"
+            );
+            let mut memo = hashbrown::HashMap::new();
+            let keys: Vec<Key> = (0..6)
+                .map(|r| prepared.key(&values, r, &mut memo))
+                .collect();
+            let mut unique = keys.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), distinct, "{grain:?}");
+            if expected {
+                for a in 0..6 {
+                    for b in 0..6 {
+                        if cells.of[a] == cells.of[b] {
+                            assert_eq!(keys[a], keys[b], "{grain:?}: rows {a} and {b}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
