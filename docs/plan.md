@@ -955,7 +955,7 @@ result(view, selection, epoch) =
   2. epoch refresh for visible dashboards
   3. background warming
 - **Coalescing:** if evaluation for epoch N is still running when N+1 is published, skip ahead to the latest epoch. Clients always get a consistent, newer frame.
-- **Frames:** for each session, after all of its subscriptions are evaluated for epoch N, the server sends **one frame** containing every changed visual's result for N. The client applies a frame atomically. That's how D11 is enforced.
+- **Frames:** for each session, after all of its subscriptions are evaluated for epoch N, the server sends **one frame** containing every changed visual's result for N. The client applies a frame atomically. That's how D11 is enforced. "Changed" is what a visual shows, not the epoch it was computed at; an epoch that changed nothing on the dashboard sends an empty frame, so the client knows what it shows is as of that epoch.
 - **Payloads:** full results in v1 (visual results are small after grouping and `limit`). Row-level deltas are a later optimization for large tables.
 
 ### 6.7 One-shot query API

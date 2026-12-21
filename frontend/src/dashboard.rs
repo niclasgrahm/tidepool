@@ -741,7 +741,7 @@ fn kpi(live: Live, info: &VisualInfo, rows: &[Vec<Value>], compare: Option<&Valu
         .unwrap_or(Value::Null);
     let fresh = live
         .board
-        .with_untracked(|b| b.fresh.contains(&(info.id.clone(), 0, dims)));
+        .with_untracked(|b| format!("kpi-value {}", b.flash(&info.id, 0, dims)));
     let delta = match (number(&value), compare.and_then(number)) {
         (Some(now), Some(then)) if then != 0.0 => Some((now - then) / then.abs() * 100.0),
         _ => None,
@@ -752,7 +752,7 @@ fn kpi(live: Live, info: &VisualInfo, rows: &[Vec<Value>], compare: Option<&Valu
     // the whole value, for when a format shortens it
     let whole = (format.is_some() && shown != display(&value)).then(|| display(&value));
     view! {
-        <p class="kpi-value" class:fresh=fresh title=whole>{shown}</p>
+        <p class=fresh title=whole>{shown}</p>
         {delta.map(|d| view! {
             <p class="kpi-delta">
                 <span class="delta" class:down=d < 0.0>{format!("{}{d:.1}%", if d >= 0.0 { "+" } else { "−" }, d = d.abs())}</span>
@@ -1104,13 +1104,13 @@ fn Table(info: VisualInfo, rows: Vec<Vec<Value>>) -> impl IntoView {
                             }>
                                 {row.into_iter().enumerate().map(|(c, v)| {
                                     let numeric = c >= dims;
-                                    let fresh = live.board.with_untracked(|b| b.fresh.contains(&(visual.clone(), r, c)));
+                                    let fresh = live.board.with_untracked(|b| b.flash(&visual, r, c));
                                     let bar = (barred == Some(c)).then(|| view! {
                                         <span class="cell-bar" style=format!("width: {:.1}%", share(Some(&v), most))></span>
                                     });
                                     let format = c.checked_sub(dims).and_then(|m| formats.get(m)).map(|f| f.as_deref());
                                     let text = formatted(&v, format.flatten());
-                                    view! { <td class:num=numeric class:fresh=fresh class:barred=barred == Some(c)>{bar}<span class="cell">{text}</span></td> }
+                                    view! { <td class:num=numeric class:fresh=!fresh.is_empty() class:again=fresh.ends_with("again") class:barred=barred == Some(c)>{bar}<span class="cell">{text}</span></td> }
                                 }).collect_view()}
                             </tr>
                         }

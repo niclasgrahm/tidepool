@@ -21,9 +21,24 @@ pub struct Board {
     pub filters: HashMap<String, FilterFrame>,
     /// Cells whose value the last frame changed: (visual, row, column).
     pub fresh: HashSet<(String, usize, usize)>,
+    /// Visuals sent an odd number of times: a cell that changes twice in a
+    /// row flashes twice only if its class changes too.
+    pub odd: HashSet<String>,
 }
 
 impl Board {
+    /// The classes that make a changed cell flash (none for any other).
+    #[must_use]
+    pub fn flash(&self, visual: &str, row: usize, column: usize) -> &'static str {
+        if !self.fresh.contains(&(visual.to_string(), row, column)) {
+            ""
+        } else if self.odd.contains(visual) {
+            "fresh"
+        } else {
+            "fresh again"
+        }
+    }
+
     /// Apply a frame: everything in it replaces what was there, as a whole.
     /// A frame older than what's shown is ignored.
     pub fn apply(&mut self, message: &ServerMessage) -> bool {
@@ -61,6 +76,9 @@ impl Board {
                         }
                     }
                 }
+            }
+            if !self.odd.remove(&visual.id) {
+                self.odd.insert(visual.id.clone());
             }
             self.visuals.insert(visual.id.clone(), visual.clone());
         }
@@ -887,6 +905,21 @@ mod tests {
         // south grew and moved to the top; north didn't change
         board.apply(&frame(2, json!([["south", "3.00"], ["north", "1.00"]])));
         assert_eq!(board.fresh, HashSet::from([("v".to_string(), 0, 1)]));
+        let first = board.flash("v", 0, 1);
+        assert!(first.starts_with("fresh"));
+        assert_eq!(board.flash("v", 1, 1), "");
+        // an epoch that changed nothing here
+        board.apply(&ServerMessage::Frame {
+            epoch: 3,
+            visuals: Vec::new(),
+            filters: Vec::new(),
+        });
+        assert_eq!((board.epoch, board.fresh.len()), (3, 0));
+        // the same cell again: another class, or the browser wouldn't
+        // start the animation over
+        board.apply(&frame(4, json!([["south", "4.00"], ["north", "1.00"]])));
+        let second = board.flash("v", 0, 1);
+        assert!(second.starts_with("fresh") && second != first, "{second}");
     }
 
     #[test]

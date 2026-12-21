@@ -27,7 +27,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -47,7 +47,7 @@ use tidepool_protocol::live::{
     RelativeWindow, SelectMode, SelectedField, SelectionChange, ServerMessage, SessionSelection,
     VisualFrame, VisualInfo,
 };
-use tidepool_protocol::{QueryDimension, QueryRequest, QuerySort};
+use tidepool_protocol::{QueryDimension, QueryRequest, QueryResult, QuerySort};
 use tidepool_store::Snapshot;
 use tokio::sync::mpsc;
 
@@ -1189,16 +1189,58 @@ pub(crate) fn request(model: &Model, visual: &tidepool_model::ir::Visual) -> Que
     }
 }
 
+/// Hashes what is written to it, so JSON is hashed without being kept.
+struct Hashing(DefaultHasher);
+
+impl std::io::Write for Hashing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn hash_of(value: &impl serde::Serialize) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    serde_json::to_string(value)
-        .unwrap_or_default()
-        .hash(&mut hasher);
-    hasher.finish()
+    let mut out = Hashing(DefaultHasher::new());
+    // hashing never fails to write, and frames always serialize
+    let _ = serde_json::to_writer(&mut out, value);
+    out.0.finish()
+}
+
+/// A hash of what a visual shows. Not of the epoch its results came from:
+/// that moves with every write to any table, whether or not the visual
+/// reads it.
+fn content_of(frame: &VisualFrame) -> u64 {
+    let VisualFrame {
+        id,
+        result,
+        error,
+        compare,
+        totals,
+    } = frame;
+    let shown = |r: &QueryResult| hash_of(&(&r.columns, &r.rows));
+    hash_of(&(
+        id,
+        result.as_ref().map(shown),
+        error,
+        compare,
+        totals.as_ref().map(|t| {
+            (
+                t.rows.as_ref().map(shown),
+                t.columns.as_ref().map(shown),
+                shown(&t.all),
+            )
+        }),
+    ))
 }
 
 /// Send a session what changed on its dashboard as of `snapshot`, as one
-/// frame. Nothing when paused, without a dashboard, or when nothing changed.
+/// frame. When nothing did, a frame without content says so for a new epoch
+/// (what's on screen is as fresh as that); otherwise nothing is sent, nor
+/// when paused or without a dashboard.
 fn refresh(state: &AppState, session: &Session, snapshot: &Arc<Snapshot>) {
     let inputs = {
         let inner = session.lock();
@@ -1244,13 +1286,15 @@ fn refresh(state: &AppState, session: &Session, snapshot: &Arc<Snapshot>) {
         found
     };
     // a filter visual is shown from its list's frames
-    let visuals: Vec<VisualFrame> = dashboard
+    // each with its hash: worked out before the session is locked
+    let visuals: Vec<(u64, VisualFrame)> = dashboard
         .visuals
         .iter()
         .filter(|v| v.visual_type != VisualType::Filter)
         .map(|v| visual_frame(state, snapshot, v, &selection, sorts.get(&v.id)))
+        .map(|v| (content_of(&v), v))
         .collect();
-    let filters: Vec<FilterFrame> = dashboard
+    let filters: Vec<(u64, FilterFrame)> = dashboard
         .lists(model)
         .iter()
         .filter_map(|f| {
@@ -1267,6 +1311,7 @@ fn refresh(state: &AppState, session: &Session, snapshot: &Arc<Snapshot>) {
                 FilterWidget::DateRange | FilterWidget::Search => None,
             }
         })
+        .map(|f| (hash_of(&f), f))
         .collect();
 
     // only what changed since this session's last frame
@@ -1279,19 +1324,22 @@ fn refresh(state: &AppState, session: &Session, snapshot: &Arc<Snapshot>) {
             return refresh(state, session, snapshot);
         }
     }
+    let newer = snapshot.epoch > inner.epoch;
     inner.epoch = snapshot.epoch;
     inner.shown = Some(selection);
     let mut changed = |key: String, hash: u64| inner.sent.insert(key, hash) != Some(hash);
     let visuals: Vec<VisualFrame> = visuals
         .into_iter()
-        .filter(|v| changed(format!("v:{}", v.id), hash_of(v)))
+        .filter(|(hash, v)| changed(format!("v:{}", v.id), *hash))
+        .map(|(_, v)| v)
         .collect();
     let filters: Vec<FilterFrame> = filters
         .into_iter()
-        .filter(|f| changed(format!("f:{}", f.field), hash_of(f)))
+        .filter(|(hash, f)| changed(format!("f:{}", f.field), *hash))
+        .map(|(_, f)| f)
         .collect();
     drop(inner);
-    if visuals.is_empty() && filters.is_empty() {
+    if visuals.is_empty() && filters.is_empty() && !newer {
         return;
     }
     session.send(ServerMessage::Frame {

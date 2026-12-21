@@ -8,7 +8,8 @@
 //! dashboard it shows. The server sends one [`ServerMessage::Frame`] per
 //! epoch with every visual and filter of that dashboard whose content
 //! changed: the client applies it as a whole, so what it shows is always
-//! one consistent epoch.
+//! one consistent epoch. When an epoch changed nothing on the dashboard its
+//! frame is empty, and says that what's shown is as of that epoch too.
 
 use std::collections::BTreeMap;
 
@@ -234,6 +235,8 @@ pub enum ServerMessage {
         can_forward: bool,
     },
     /// What changed on the open dashboard as of `epoch`, applied as a whole.
+    /// What isn't in it is unchanged as of `epoch`; both lists are empty when
+    /// everything is.
     Frame {
         epoch: u64,
         visuals: Vec<VisualFrame>,
@@ -397,7 +400,8 @@ pub struct SelectedField {
     pub contains: Option<String>,
 }
 
-/// A visual's new content.
+/// A visual's new content. It's sent again only when what it shows changes,
+/// so the epoch in its results can be older than the newest frame's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VisualFrame {
     pub id: String,
