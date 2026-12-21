@@ -314,6 +314,13 @@ change to `auth`, `listen` or `agents` is class `security`
   that reads them), and answers per epoch. A new cache must key the same
   way, and get a planted-bug check against the oracle's history replay.
 
+- **Skipping** (`Prepared::skips`): a condition on one of the anchor's own
+  integer, time or dictionary columns rules out segments by the min and max
+  stored when they were sealed (`ColumnData::range`), and morsels by those a
+  scan noted (`cache::Zones`). `select` then leaves no rows, and `scan`
+  returns before decoding anything. A new kind of `Test` skips nothing until
+  `outside` knows it.
+
 - **Both ways** (`assoc.rs`, `filter_direction: both`): before planning,
   each anchor's selection gets one `Condition::Set` per relationship into a
   table it reaches (other than the way it got there) whose many side has

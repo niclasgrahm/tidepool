@@ -42,7 +42,7 @@ use tidepool_store::dict::{DictSnapshot, DictValue};
 use tidepool_store::store::{ColumnLayout, SegmentView, Snapshot, TableSnapshot};
 use tidepool_store::value::{Storage, Value};
 
-use crate::cache::{Caches, JoinColumn, Narrow, TextHits};
+use crate::cache::{Caches, JoinColumn, Narrow, TextHits, Zone, Zones};
 use crate::derived::DerivedDict;
 use crate::exec::scalar;
 use crate::plan::{AnchorPlan, Target};
@@ -116,8 +116,8 @@ pub(crate) struct Prepared<'s> {
     reads: Vec<Read<'s>>,
     /// (read, truncation) per dimension.
     dims: Vec<(usize, Option<Part>)>,
-    /// Per condition: its read and its test.
-    conditions: Vec<(usize, Test)>,
+    /// Per condition: its read, its test, and what it can skip by.
+    conditions: Vec<(usize, Test, Bounds)>,
     aggs: Vec<Agg>,
     /// Dense group ids: the code space of each dimension.
     dense: Option<Vec<usize>>,
@@ -137,6 +137,49 @@ enum Test {
         needle: Arc<Needle>,
         hits: Option<Vec<Arc<TextHits>>>,
     },
+}
+
+/// What tells, without reading them, that no row of some segment or morsel
+/// passes a condition on one of the anchor's own columns.
+enum Bounds {
+    None,
+    /// Integers: the segment's min and max, and with caches each morsel's.
+    Ints(Option<Vec<Arc<Zones>>>),
+    /// The codes that pass, ascending, against the segment's min and max.
+    Codes(Vec<u32>),
+}
+
+/// An IN list is compared with a zone's bounds value by value up to this
+/// many; longer ones are left to the scan.
+const SKIP_IN: usize = 64;
+
+/// Whether no integer in `min..=max` passes `test`.
+fn outside(test: &Test, (min, max): (i64, i64)) -> bool {
+    match test {
+        Test::IntRange(from, to) => from.is_some_and(|f| max < f) || to.is_some_and(|t| min >= t),
+        Test::IntIn(set) => set.len() <= SKIP_IN && !set.iter().any(|v| (min..=max).contains(v)),
+        _ => false,
+    }
+}
+
+/// The smallest and largest non-NULL value.
+fn bounds_of(values: &[i64], nulls: &[bool]) -> Zone {
+    let (min, max) =
+        values
+            .iter()
+            .zip(nulls)
+            .fold((i64::MAX, i64::MIN), |(min, max), (v, null)| {
+                if *null {
+                    (min, max)
+                } else {
+                    (min.min(*v), max.max(*v))
+                }
+            });
+    if min <= max {
+        Zone::Between(min, max)
+    } else {
+        Zone::Nulls
+    }
 }
 
 struct Agg {
@@ -434,12 +477,27 @@ pub(crate) fn prepare<'s>(
                 },
                 Kind::Floats => Test::Floats(condition.clone()),
             };
-            Some((*access, test))
+            let own = read.gathered.is_none() && read.derived.is_none() && read.shift.is_none();
+            let bounds = match &test {
+                Test::IntRange(..) | Test::IntIn(_) if own => Bounds::Ints(caches.and_then(|c| {
+                    let anchor = snapshot.table(plan.table)?;
+                    Some(c.zones(&anchor.segments, read.column))
+                })),
+                Test::Codes(pass) if own => Bounds::Codes(
+                    pass.iter()
+                        .enumerate()
+                        .filter(|(_, pass)| **pass)
+                        .filter_map(|(code, _)| u32::try_from(code).ok())
+                        .collect(),
+                ),
+                _ => Bounds::None,
+            };
+            Some((*access, test, bounds))
         })
         .collect::<Option<Vec<_>>>()?;
     // searches last: they cost the most per row, so the cheaper tests
     // leave them fewer rows
-    conditions.sort_by_key(|(_, test)| matches!(test, Test::Text { .. }));
+    conditions.sort_by_key(|(_, test, _)| matches!(test, Test::Text { .. }));
 
     let mut aggs = Vec::new();
     for agg in &plan.aggs {
@@ -1900,6 +1958,31 @@ impl Prepared<'_> {
         }
     }
 
+    /// Whether some condition rules out every row of a morsel, going by the
+    /// min and max of its segment, or its own when a scan has noted them.
+    fn skips(&self, view: &SegmentView, segment: usize, start: usize) -> bool {
+        self.conditions.iter().any(|(read, test, bounds)| {
+            let column = &view.data.columns[self.reads[*read].column];
+            match bounds {
+                Bounds::None => false,
+                Bounds::Ints(zones) => {
+                    column.range().is_some_and(|range| outside(test, range))
+                        || zones
+                            .as_ref()
+                            .and_then(|z| z.get(segment)?.get(start))
+                            .is_some_and(|zone| match zone {
+                                Zone::Nulls => true,
+                                Zone::Between(min, max) => outside(test, (min, max)),
+                            })
+                }
+                Bounds::Codes(passing) => column.range().is_some_and(|(min, max)| {
+                    let at = passing.partition_point(|code| i64::from(*code) < min);
+                    passing.get(at).is_none_or(|code| i64::from(*code) > max)
+                }),
+            }
+        })
+    }
+
     /// The rows of a morsel `task` counts that pass every condition, as
     /// offsets from `rows.start`, into `scratch.sel`: live rows from the
     /// task's start (or its deleted ones). The reads the conditions needed
@@ -1929,6 +2012,9 @@ impl Prepared<'_> {
         loaded.clear();
         loaded.resize(self.reads.len(), false);
         sel.clear();
+        if self.skips(view, segment, rows.start) {
+            return;
+        }
         let len = u32::try_from(rows.len()).unwrap_or(u32::MAX);
         let start = u32::try_from(rows.start).unwrap_or(u32::MAX);
         if let Task::Remove(offsets) = task {
@@ -1962,7 +2048,7 @@ impl Prepared<'_> {
             let skip = u32::try_from(from - rows.start).unwrap_or(u32::MAX);
             sel.retain(|r| *r >= skip);
         }
-        for (read, test) in &self.conditions {
+        for (read, test, bounds) in &self.conditions {
             if let Test::Text { needle, hits } = test {
                 let hits = hits.as_ref().and_then(|h| h.get(segment)).map(|h| &**h);
                 let column = &view.data.columns[self.reads[*read].column];
@@ -1970,8 +2056,18 @@ impl Prepared<'_> {
                 continue;
             }
             if !loaded[*read] {
+                let whole = sel.len() * SPARSE >= rows.len();
                 self.load(view, segment, *read, rows.clone(), sel, &mut buffers[*read]);
                 loaded[*read] = true;
+                // every row was decoded: note the morsel's bounds for the
+                // next selection
+                if whole
+                    && let (Bounds::Ints(Some(zones)), Values::Ints(v, n)) =
+                        (bounds, &buffers[*read])
+                    && let Some(zones) = zones.get(segment)
+                {
+                    zones.note(rows.start, || bounds_of(v, n));
+                }
             }
             match (test, &buffers[*read]) {
                 (Test::Codes(pass), Values::Codes(c)) => {
@@ -2020,6 +2116,9 @@ impl Prepared<'_> {
             sel,
             ..
         } = scratch;
+        if sel.is_empty() {
+            return;
+        }
         for read in 0..self.reads.len() {
             if !loaded[read] && self.reads[read].kind != Kind::Text {
                 self.load(view, segment, read, rows.clone(), sel, &mut buffers[read]);
@@ -2654,5 +2753,176 @@ impl Prepared<'_> {
             out.push((Vec::new(), values));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidepool_config::ConfigSet;
+    use tidepool_model::{Catalog, compile};
+    use tidepool_store::batch::{Shape, json_array};
+    use tidepool_store::{Op, Store};
+
+    const EVENTS: &str = "name: events
+mode: append
+columns:
+  at: { type: timestamp, nullable: true }
+  day: { type: date }
+  n: { type: int64 }
+";
+    const MODEL: &str = r#"version: "0.2.0"
+name: events
+datasets:
+  - name: events
+    source: events
+metrics:
+  - name: total
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "SUM(events.n)" }] }
+"#;
+
+    /// Two sealed segments of three morsels, a row a day from 2026-01-01,
+    /// and a chunk not sealed yet.
+    fn snapshot() -> Snapshot {
+        let (set, _) = ConfigSet::from_files(vec![
+            ("tables/events.yaml".to_string(), EVENTS.to_string()),
+            ("model.ossie.yaml".to_string(), MODEL.to_string()),
+        ]);
+        let model = match compile(&set, &Catalog::default()) {
+            (Some(compiled), _) => Arc::new(compiled.model),
+            (None, d) => panic!("the model should compile: {d:?}"),
+        };
+        let Some(spec) = model.table_named("events") else {
+            panic!("no table events");
+        };
+        let rows = MORSEL * 3;
+        let mut store = Store::with_seal_rows(Arc::clone(&model), rows);
+        let mut last = None;
+        for range in [0..rows, rows..rows * 2, rows * 2..rows * 2 + 5] {
+            let json: Vec<String> = range
+                .map(|i| {
+                    let day = date_from_days(20454 + i32::try_from(i).unwrap_or(0));
+                    let day = day.map(|d| d.to_string()).unwrap_or_default();
+                    format!(r#"{{"at": "{day}T00:00:00", "day": "{day}", "n": 1}}"#)
+                })
+                .collect();
+            let json = format!("[{}]", json.join(","));
+            match json_array(spec, Shape::Rows, json.as_bytes()) {
+                Ok(batch) => store.apply(spec.id, Op::Write, &batch),
+                Err(rejected) => panic!("{rejected:?}"),
+            };
+            last = store.publish();
+        }
+        last.unwrap_or_else(|| panic!("expected an epoch"))
+    }
+
+    /// The morsels a selection skips, by (segment, morsel), and its answer.
+    fn skipped(
+        snapshot: &Snapshot,
+        caches: Option<&Caches>,
+        field: &str,
+        condition: Condition,
+    ) -> (Vec<(usize, usize)>, Scalar) {
+        let model = &snapshot.model;
+        let Some(events) = model.table_named("events") else {
+            panic!("no table events");
+        };
+        let mut selection = crate::Selection::default();
+        selection.0.insert(
+            tidepool_model::ir::FieldRef {
+                table: events.id,
+                field: field.to_string(),
+            },
+            condition,
+        );
+        let query = crate::Query {
+            metrics: vec![model.metrics[0].id],
+            selection,
+            ..crate::Query::default()
+        };
+        let plan = match crate::plan::plan(model, &query, &|_, s| Ok(s.clone())) {
+            Ok(plan) => plan,
+            Err(e) => panic!("{e}"),
+        };
+        let table = snapshot
+            .table(events.id)
+            .unwrap_or_else(|| panic!("no rows"));
+        let mut prepared = prepare(model, snapshot, &plan.anchors[0], caches)
+            .unwrap_or_else(|| panic!("the fast path should take it"));
+        let answer = prepared.run(table, snapshot.epoch, None)[0].1[0].clone();
+        let mut out = Vec::new();
+        for (s, view) in table.segments.iter().enumerate() {
+            for m in 0..(view.data.rows as usize).div_ceil(MORSEL) {
+                if prepared.skips(view, s, m * MORSEL) {
+                    out.push((s, m));
+                }
+            }
+        }
+        (out, answer)
+    }
+
+    /// The days from `from` to before `to`, as `at` or `day` holds them.
+    fn days(field: &str, from: usize, to: usize) -> Condition {
+        let bound = |i: usize| {
+            let day = 20454 + i64::try_from(i).unwrap_or(0);
+            Some(if field == "day" {
+                Scalar::Date(i32::try_from(day).unwrap_or(0))
+            } else {
+                Scalar::Timestamp(day * DAY)
+            })
+        };
+        Condition::Range {
+            from: bound(from),
+            to: bound(to),
+        }
+    }
+
+    #[test]
+    fn a_range_skips_segments_it_cannot_match() {
+        let snapshot = snapshot();
+        let one = MORSEL * 3;
+        for field in ["at", "day"] {
+            // the last row of the first segment
+            let (skips, answer) = skipped(&snapshot, None, field, days(field, one - 1, one));
+            assert_eq!(skips, [(1, 0), (1, 1), (1, 2)], "{field}");
+            assert_eq!(answer, Scalar::Int(1));
+            // from there into the second: neither is skipped
+            let (skips, answer) = skipped(&snapshot, None, field, days(field, one - 1, one + 1));
+            assert_eq!((skips, answer), (vec![], Scalar::Int(2)), "{field}");
+        }
+        let one_day = Condition::In(vec![Scalar::Timestamp((20454 + 1) * DAY)]);
+        let (skips, answer) = skipped(&snapshot, None, "at", one_day);
+        assert_eq!(skips, [(1, 0), (1, 1), (1, 2)]);
+        assert_eq!(answer, Scalar::Int(1));
+    }
+
+    #[test]
+    fn a_scan_notes_morsel_bounds_the_next_selection_skips_by() {
+        let snapshot = snapshot();
+        let caches = Caches::new(1 << 20);
+        let everything = days("at", 0, MORSEL * 10);
+        assert_eq!(
+            skipped(&snapshot, Some(&caches), "at", everything).0,
+            Vec::new()
+        );
+        // the second morsel of the first segment only; the open chunk too
+        // is skipped by the bounds noted for it
+        let (skips, answer) = skipped(
+            &snapshot,
+            Some(&caches),
+            "at",
+            days("at", MORSEL, MORSEL * 2),
+        );
+        assert_eq!(skips, [(0, 0), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0)]);
+        assert_eq!(answer, Scalar::Int(i64::try_from(MORSEL).unwrap_or(0)));
+    }
+
+    #[test]
+    fn a_morsel_of_nulls_has_no_bounds() {
+        assert_eq!(bounds_of(&[0, 0], &[true, true]), Zone::Nulls);
+        assert_eq!(
+            bounds_of(&[0, 7, -3], &[true, false, false]),
+            Zone::Between(-3, 7)
+        );
     }
 }
