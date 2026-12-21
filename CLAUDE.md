@@ -453,7 +453,9 @@ cache that outlives its data. The incremental oracle (`check_live`) goes
 further: writes go to Tidepool and DuckDB one at a time, and after every
 epoch a few live queries on one cached engine must equal DuckDB's cold
 answer as of that epoch. `f0` is sometimes keyed, so fact rows get
-rewritten and deleted after they were counted. A failure names the
+rewritten and deleted after they were counted. A second engine is asked
+only every few epochs, so it has to cope with segments that were merged or
+dropped since. A failure names the
 seed and the query: `TIDEPOOL_ORACLE_SEED=<n> cargo test -p tidepool-oracle`
 reproduces it. Debug builds use 13-row morsels so small data still splits
 segments. When you add a query feature, extend the generator so the oracle

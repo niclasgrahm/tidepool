@@ -478,8 +478,13 @@ pub fn check_live(seed: u64, live: usize) -> Result<usize, String> {
         .map_err(|e| format!("seed {seed}: {e}"))?;
 
     let db = duck::empty(&schema).map_err(|e| format!("seed {seed}: {e}"))?;
-    let mut store = Store::with_seal_rows(Arc::clone(&model), 8 + rng.below(200));
+    // often tiny segments, so that some lose their every row and are dropped
+    let most = if rng.chance(50) { 8 } else { 200 };
+    let mut store = Store::with_seal_rows(Arc::clone(&model), 2 + rng.below(most));
     let engine = Engine::default();
+    // a dashboard opened now and then: what it kept is some epochs old, and
+    // segments it counted may be merged or gone
+    let (seldom, every) = (Engine::default(), 2 + seed % 3);
     let mut compared = 0;
     // a `rows` view kept live as well: its kept answer brought up to date
     // epoch by epoch (new rows in front, deleted ones gone)
@@ -508,13 +513,19 @@ pub fn check_live(seed: u64, live: usize) -> Result<usize, String> {
             let ours = engine
                 .run(snapshot, live)
                 .map_err(|e| format!("seed {seed} live query {q}: {e}"))?;
-            let ours: Vec<Vec<Canon>> = ours
-                .rows
-                .iter()
-                .map(|r| r.iter().map(canon).collect())
-                .collect();
+            let canonical = |rows: &[Vec<Scalar>]| -> Vec<Vec<Canon>> {
+                rows.iter().map(|r| r.iter().map(canon).collect()).collect()
+            };
+            if snapshot.epoch.is_multiple_of(every) {
+                let late = seldom
+                    .run(snapshot, live)
+                    .map_err(|e| format!("seed {seed} seldom query {q}: {e}"))?;
+                let path = format!("every {every} epochs, epoch {}", snapshot.epoch);
+                let late = canonical(&late.rows);
+                compare(seed, q, &path, query, &sql, late, theirs.clone())?;
+            }
             let path = format!("live, epoch {}", snapshot.epoch);
-            compare(seed, q, &path, query, &sql, ours, theirs)?;
+            compare(seed, q, &path, query, &sql, canonical(&ours.rows), theirs)?;
             *compared += 1;
         }
         Ok(())
