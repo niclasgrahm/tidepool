@@ -15,27 +15,9 @@ use crate::{assoc, exec, hierarchy, plan};
 /// Each value with its rows, sorted by [`Scalar::sort_cmp`].
 pub type Values = Vec<(Scalar, i64)>;
 
-/// [`crate::Engine::values`]: the same answer while the tables it is
-/// computed from stay as they are, whatever is written to others.
-pub(crate) fn cached(
-    snapshot: &Snapshot,
-    field: &FieldRef,
-    selection: &Selection,
-    caches: &Caches,
-) -> Result<Arc<Values>, QueryError> {
-    let (selection, tables) = reads(snapshot, field, selection)?;
-    let key = format!("{field:?} {selection:?}");
-    if let Some(values) = caches.values(&key, &snapshot.model, &tables) {
-        return Ok(values);
-    }
-    let values = Arc::new(compute(snapshot, field, &selection, Some(caches))?);
-    caches.keep_values(key, &snapshot.model, &tables, &values);
-    Ok(values)
-}
-
 /// The part of `selection` that can change `field`'s values, and every
 /// table they are computed from.
-fn reads<'a>(
+pub(crate) fn reads<'a>(
     snapshot: &'a Snapshot,
     field: &FieldRef,
     selection: &Selection,

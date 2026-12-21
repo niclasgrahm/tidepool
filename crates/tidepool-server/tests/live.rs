@@ -274,6 +274,66 @@ async fn a_visual_is_sent_again_only_when_what_it_shows_changes() {
 }
 
 #[tokio::test]
+async fn many_sessions_each_get_one_frame_of_their_own_per_epoch() {
+    let (state, url) = server().await;
+    let customers: Vec<Value> = (0..12)
+        .map(|n| json!({"customer_id": format!("n{n}"), "name": "N", "region": format!("region {n}")}))
+        .collect();
+    post(
+        &state,
+        "/v1/tables/customers/rows?wait=visible",
+        &json!(customers),
+    )
+    .await;
+    // each looks at a region of its own
+    let mut sockets = Vec::new();
+    for n in 0..12 {
+        let mut socket = connect(&url).await;
+        say(
+            &mut socket,
+            json!({"type": "open_dashboard", "id": "sales"}),
+        )
+        .await;
+        next(&mut socket, "frame").await;
+        say(
+            &mut socket,
+            json!({"type": "select", "field": "customers.region",
+                   "values": [format!("region {n}")], "mode": "replace"}),
+        )
+        .await;
+        next(&mut socket, "frame").await;
+        sockets.push(socket);
+    }
+    for round in 1..=3 {
+        let orders: Vec<Value> = (0..12)
+            .map(|n| {
+                order(
+                    &format!("r{round}n{n}"),
+                    &format!("n{n}"),
+                    "paid",
+                    &format!("{}.00", n + 1),
+                )
+            })
+            .collect();
+        post(&state, "/v1/tables/orders/rows", &json!(orders)).await;
+        let mut epochs = Vec::new();
+        for (n, socket) in sockets.iter_mut().enumerate() {
+            let frame = next(socket, "frame").await;
+            let revenue = format!("{}.00", (n + 1) * round);
+            assert_eq!(rows(&frame, "kpi_revenue"), json!([[revenue]]), "{n}");
+            // every part of it is of the same rows
+            assert_eq!(
+                rows(&frame, "by_region"),
+                json!([[format!("region {n}"), revenue]])
+            );
+            epochs.push(frame["epoch"].clone());
+        }
+        epochs.dedup();
+        assert_eq!(epochs.len(), 1, "one epoch for all: {epochs:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_paused_session_gets_no_frames_until_it_resumes() {
     let (state, url) = server().await;
     let mut socket = connect(&url).await;

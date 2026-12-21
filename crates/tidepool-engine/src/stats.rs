@@ -21,6 +21,11 @@ fn bits(value: f64) -> u64 {
 }
 
 impl Counted {
+    /// Bytes held, roughly.
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(u64, u64)>()
+    }
+
     pub(crate) fn add(&mut self, value: f64) {
         if !value.is_nan() {
             *self.0.entry(bits(value)).or_insert(0) += 1;

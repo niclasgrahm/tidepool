@@ -768,12 +768,8 @@ pub(crate) fn execute(
                 // a kept answer for this anchor is brought up to date
                 Some(caches) => {
                     let key = format!("{:p} {anchor:?}", Arc::as_ptr(&snapshot.model));
-                    let mut kept = caches.take_anchor(&key);
-                    let groups = prepared.run(table, snapshot.epoch, Some(&mut kept));
-                    if let Some(kept) = kept {
-                        caches.keep_anchor(key, kept);
-                    }
-                    groups
+                    let mut turn = caches.anchor(key);
+                    prepared.run(table, snapshot.epoch, Some(&mut turn.kept))
                 }
                 None => prepared.run(table, snapshot.epoch, None),
             },

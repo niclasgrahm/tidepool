@@ -314,6 +314,14 @@ change to `auth`, `listen` or `agents` is class `security`
   that reads them), a field's values per selection (`values.rs`, what
   filter lists show), and answers per epoch. A new cache must key the same
   way, and get a planted-bug check against the oracle's history replay.
+  What can be large has a budget in bytes with a running total (`lru.rs`),
+  never a walk over the entries per query.
+- **One computation per question** (`flight.rs`): a query, `rows` or list
+  asked for while the same one is being computed waits for that answer
+  (`Engine::once`), and a kept anchor answer is brought up to date by one
+  query at a time (`AnchorTurn`). A rayon worker never waits
+  (`may_wait`): it computes its own. An error or a panic lets the waiting
+  ones go on.
 
 - **Both ways** (`assoc.rs`, `filter_direction: both`): before planning,
   each anchor's selection gets one `Condition::Set` per relationship into a
@@ -384,7 +392,8 @@ windows, and hashes of what it last sent, so a frame carries only what
 changed. Every visual is run through the shared `Engine` with its selection
 cut to the fields that can change it (`tidepool_engine::relevant`), which
 is what makes sessions on the same dashboard share work. One epoch loop
-refreshes every session from the newest snapshot (coalescing); selection
+refreshes every session from the newest snapshot (coalescing), a few at a
+time on threads of its own (`refresh_each`); selection
 changes are answered at once, outside it. Never hold a session's lock
 while calling `Session::send`: it takes the lock itself. A `filter` visual
 has no query frame: it's shown from the filter frames of its field

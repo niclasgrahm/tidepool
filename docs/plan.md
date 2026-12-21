@@ -933,6 +933,8 @@ result(view, selection, epoch) =
 
 A filter list's values and their rows are kept per (field, relevant selection) as long as every table they come from is the same `Arc`, so an epoch that didn't touch those tables costs a list nothing; its frame is built for the window on screen only.
 
+**As built (2026-12-22):** budgets are bytes, not counts: kept anchor answers (with everything their aggregates hold on to: distinct sets, medians' values), an epoch's results, lists' values, join columns and text hits each have one, and running totals make checking them free. An answer built with a relationship map that was replaced is dropped at the next epoch, as it can't be brought up to date. The same question asked by several sessions at once is computed once: the others wait for it (never a rayon worker, which the computation may need).
+
 **The tail partial is incremental** for append-only tails: `partial(tail @ N) = merge(partial(tail @ N−1), aggregate(rows appended since N−1))`. When the tail has deletes since N−1 (upserts that replaced tail rows), recompute the tail partial. That costs at most one segment's worth of rows.
 
 **Invalidation rules:**
@@ -951,7 +953,7 @@ A filter list's values and their rows are kept per (field, relevant selection) a
 ### 6.6 Subscription manager
 
 - A **subscription** = `(ViewQuery, relevant Selection)`, keyed by hash and refcounted by sessions. The refcount is why several users on one dashboard cost about the same as one.
-- **Per epoch:** find subscriptions whose dependency set (tables, plus changed columns via `dim_version_vector`) intersects the epoch's changes. Re-evaluate them in parallel and produce new result frames.
+- **Per epoch:** find subscriptions whose dependency set (tables, plus changed columns via `dim_version_vector`) intersects the epoch's changes. Re-evaluate them in parallel and produce new result frames. (As built: sessions are refreshed several at a time, half the cores and 8 at most, all from one snapshot, one frame each; shared questions meet in the engine.)
 - **Priorities:**
   1. interactive (selection just changed in some session)
   2. epoch refresh for visible dashboards

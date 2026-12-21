@@ -120,7 +120,13 @@ fn answer(snapshot: &Snapshot, query: &Query) -> Vec<(Scalar, i64)> {
     };
     let fast = of(run(snapshot, query));
     assert_eq!(fast, of(run_general(snapshot, query)), "general path");
-    assert_eq!(fast, of(Engine::default().run(snapshot, query)), "cached");
+    assert_eq!(
+        fast,
+        of(Engine::default()
+            .run(snapshot, query)
+            .map(std::sync::Arc::unwrap_or_clone)),
+        "cached"
+    );
     fast
 }
 

@@ -191,7 +191,8 @@ pub fn measure(lines: u64, runs: usize) {
         }
     };
     let counted =
-        |answer: Result<tidepool_engine::ResultSet, tidepool_engine::QueryError>| match answer {
+        |answer: Result<Arc<tidepool_engine::ResultSet>, tidepool_engine::QueryError>| match answer
+        {
             Ok(a) => a.rows.first().and_then(|r| r.first()).cloned(),
             Err(e) => panic!("{e}"),
         };
@@ -204,7 +205,7 @@ pub fn measure(lines: u64, runs: usize) {
         ("=(4", "rare, no letters"),
         ("zzqx", "nowhere"),
     ] {
-        let found = counted(tidepool_engine::run(&snapshot, &count(text, None)));
+        let found = counted(tidepool_engine::run(&snapshot, &count(text, None)).map(Arc::new));
         let took = best(
             runs,
             |_| Engine::default(),

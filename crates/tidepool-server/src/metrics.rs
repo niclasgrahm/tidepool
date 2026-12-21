@@ -255,6 +255,19 @@ pub fn render(state: &AppState) -> String {
         "Memory held by the query engine's caches.",
         state.engine.cache_bytes() as f64,
     );
+    out.family(
+        "tidepool_engine_answers_total",
+        "counter",
+        "Answers of the query engine: from a cache, shared with a query computing the same, or computed.",
+    );
+    let answers = state.engine.answers();
+    for (from, n) in [
+        ("cache", answers.cached),
+        ("shared", answers.shared),
+        ("computed", answers.computed),
+    ] {
+        out.sample("tidepool_engine_answers_total", &[("from", from)], n as f64);
+    }
     out.one(
         "tidepool_sessions",
         "gauge",

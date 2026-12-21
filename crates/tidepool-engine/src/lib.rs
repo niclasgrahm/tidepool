@@ -10,6 +10,7 @@ mod cache;
 mod derived;
 mod exec;
 mod fast;
+mod flight;
 pub mod hierarchy;
 mod lru;
 mod plan;
@@ -21,6 +22,7 @@ mod values;
 mod window;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tidepool_expr::Scalar;
 use tidepool_model::ir::FieldRef;
@@ -58,8 +60,32 @@ pub fn run_general(snapshot: &Snapshot, query: &Query) -> Result<ResultSet, Quer
 /// The engine with its caches (plan §6.5): what a server keeps for its
 /// lifetime and every query goes through. Answers are always the same as
 /// [`run`]'s; only how much is recomputed differs.
+///
+/// Shared by every thread that has a question: the same one asked by several
+/// at once is computed by the first, and the others wait for its answer.
 pub struct Engine {
     caches: cache::Caches,
+    answering: flight::Flights<Arc<ResultSet>>,
+    listing: flight::Flights<Arc<Values>>,
+    counts: Counts,
+}
+
+#[derive(Default)]
+struct Counts {
+    cached: AtomicU64,
+    shared: AtomicU64,
+    computed: AtomicU64,
+}
+
+/// How an [`Engine`]'s answers were come by, since it was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answers {
+    /// Found in a cache.
+    pub cached: u64,
+    /// Being computed for someone else already.
+    pub shared: u64,
+    /// Computed, or brought up to date.
+    pub computed: u64,
 }
 
 impl Default for Engine {
@@ -74,6 +100,60 @@ impl Engine {
     pub fn new(join_budget: usize) -> Self {
         Self {
             caches: cache::Caches::new(join_budget),
+            answering: flight::Flights::default(),
+            listing: flight::Flights::default(),
+            counts: Counts::default(),
+        }
+    }
+
+    /// The answer `find` has kept, or the one being computed for `query` as
+    /// of `epoch`, or `compute`'s, which it keeps where `find` looks.
+    fn once<T: Clone>(
+        &self,
+        flights: &flight::Flights<T>,
+        epoch: u64,
+        query: &str,
+        find: impl Fn() -> Option<T>,
+        compute: impl FnOnce() -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        let count = |n: &AtomicU64| n.fetch_add(1, Ordering::Relaxed);
+        if let Some(answer) = find() {
+            count(&self.counts.cached);
+            return Ok(answer);
+        }
+        let lead = match flights.join(epoch, query) {
+            flight::Turn::Landed(answer) => {
+                count(&self.counts.shared);
+                return Ok(answer);
+            }
+            flight::Turn::Lead(lead) => {
+                // the one before may have landed since we looked
+                if let Some(answer) = find() {
+                    count(&self.counts.cached);
+                    lead.land(answer.clone());
+                    return Ok(answer);
+                }
+                Some(lead)
+            }
+            flight::Turn::Alone => None,
+        };
+        self.caches.sweep(epoch);
+        let answer = compute()?;
+        count(&self.counts.computed);
+        if let Some(lead) = lead {
+            lead.land(answer.clone());
+        }
+        Ok(answer)
+    }
+
+    /// How its answers were come by so far.
+    #[must_use]
+    pub fn answers(&self) -> Answers {
+        let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        Answers {
+            cached: read(&self.counts.cached),
+            shared: read(&self.counts.shared),
+            computed: read(&self.counts.computed),
         }
     }
 
@@ -81,7 +161,7 @@ impl Engine {
     ///
     /// # Errors
     /// As [`run`].
-    pub fn run(&self, snapshot: &Snapshot, query: &Query) -> Result<ResultSet, QueryError> {
+    pub fn run(&self, snapshot: &Snapshot, query: &Query) -> Result<Arc<ResultSet>, QueryError> {
         // `now` matters only to windows ending with the current period, which
         // move a minute at the finest: keyed by the minute, so a cached answer
         // is still found the next second
@@ -103,13 +183,18 @@ impl Engine {
             ..query.clone()
         };
         let key = format!("{:p} {keyed:?}", std::sync::Arc::as_ptr(&snapshot.model));
-        if let Some(result) = self.caches.result(snapshot.epoch, &key) {
-            return Ok(result);
-        }
-        self.caches.sweep();
-        let result = answer(snapshot, query, true, Some(&self.caches))?;
-        self.caches.keep_result(snapshot.epoch, key, result.clone());
-        Ok(result)
+        let epoch = snapshot.epoch;
+        self.once(
+            &self.answering,
+            epoch,
+            &key,
+            || self.caches.result(epoch, &key),
+            || {
+                let result = Arc::new(answer(snapshot, query, true, Some(&self.caches))?);
+                self.caches.keep_result(epoch, &key, &result);
+                Ok(result)
+            },
+        )
     }
 
     /// The newest rows passing a selection (plan §5.7), kept up to date
@@ -117,18 +202,27 @@ impl Engine {
     ///
     /// # Errors
     /// As [`rows`].
-    pub fn rows(&self, snapshot: &Snapshot, query: &RowsQuery) -> Result<ResultSet, QueryError> {
+    pub fn rows(
+        &self,
+        snapshot: &Snapshot,
+        query: &RowsQuery,
+    ) -> Result<Arc<ResultSet>, QueryError> {
         let key = format!(
             "rows {:p} {query:?}",
             std::sync::Arc::as_ptr(&snapshot.model)
         );
-        if let Some(result) = self.caches.result(snapshot.epoch, &key) {
-            return Ok(result);
-        }
-        self.caches.sweep();
-        let result = rows::answer(snapshot, query, true, Some(&self.caches))?;
-        self.caches.keep_result(snapshot.epoch, key, result.clone());
-        Ok(result)
+        let epoch = snapshot.epoch;
+        self.once(
+            &self.answering,
+            epoch,
+            &key,
+            || self.caches.result(epoch, &key),
+            || {
+                let result = Arc::new(rows::answer(snapshot, query, true, Some(&self.caches))?);
+                self.caches.keep_result(epoch, &key, &result);
+                Ok(result)
+            },
+        )
     }
 
     /// How many rows of `field`'s table have each value of `field`, under
@@ -144,7 +238,21 @@ impl Engine {
         field: &FieldRef,
         selection: &Selection,
     ) -> Result<Arc<Values>, QueryError> {
-        values::cached(snapshot, field, selection, &self.caches)
+        let (selection, tables) = values::reads(snapshot, field, selection)?;
+        let model = &snapshot.model;
+        let key = format!("{:p} {field:?} {selection:?}", Arc::as_ptr(model));
+        self.once(
+            &self.listing,
+            snapshot.epoch,
+            &key,
+            || self.caches.values(&key, model, &tables),
+            || {
+                let caches = Some(&self.caches);
+                let values = Arc::new(values::compute(snapshot, field, &selection, caches)?);
+                self.caches.keep_values(&key, model, &tables, &values);
+                Ok(values)
+            },
+        )
     }
 
     /// The tree of a hierarchy field (plan §5.6), kept while its table is
@@ -163,7 +271,7 @@ impl Engine {
         hierarchy::get(snapshot, Some(&self.caches), field.table, &columns).map(Some)
     }
 
-    /// Bytes held by the caches (join columns and kept answers).
+    /// Bytes held by the caches.
     #[must_use]
     pub fn cache_bytes(&self) -> usize {
         self.caches.bytes()

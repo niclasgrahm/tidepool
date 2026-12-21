@@ -282,7 +282,10 @@ pub fn check_seed(seed: u64, queries: usize) -> Result<usize, String> {
         for (path, ours) in [
             ("fast", run(snapshot, &engine)),
             ("general", run_general(snapshot, &engine)),
-            ("cached", cached.run(snapshot, &engine)),
+            (
+                "cached",
+                cached.run(snapshot, &engine).map(Arc::unwrap_or_clone),
+            ),
         ] {
             let ours = ours
                 .map_err(|e| format!("seed {seed} query {q}: Tidepool refused {query:?}: {e}"))?;
@@ -410,7 +413,10 @@ fn check_rows(
     let newest: Vec<Vec<Canon>> = canon_rows(&every).into_iter().take(limit).collect();
     for (path, ours) in [
         ("rows, general", rows_general(snapshot, &all)),
-        ("rows, cached", cached.rows(snapshot, &all)),
+        (
+            "rows, cached",
+            cached.rows(snapshot, &all).map(Arc::unwrap_or_clone),
+        ),
     ] {
         let ours = ours.map_err(|e| format!("seed {seed} query {q}: {path}: {e}"))?;
         if canon_rows(&ours) != canon_rows(&every) {
@@ -422,7 +428,10 @@ fn check_rows(
     for (path, ours) in [
         ("newest rows", rows(snapshot, &some)),
         ("newest rows, general", rows_general(snapshot, &some)),
-        ("newest rows, cached", cached.rows(snapshot, &some)),
+        (
+            "newest rows, cached",
+            cached.rows(snapshot, &some).map(Arc::unwrap_or_clone),
+        ),
     ] {
         let ours = ours.map_err(|e| format!("seed {seed} query {q}: {path}: {e}"))?;
         if canon_rows(&ours) != newest {
@@ -713,7 +722,10 @@ pub fn check_migration(seed: u64, queries: usize) -> Result<usize, String> {
         for (path, ours) in [
             ("migrated, fast", run(&snapshot, &engine)),
             ("migrated, general", run_general(&snapshot, &engine)),
-            ("migrated, cached", cached.run(&snapshot, &engine)),
+            (
+                "migrated, cached",
+                cached.run(&snapshot, &engine).map(Arc::unwrap_or_clone),
+            ),
         ] {
             let ours = ours
                 .map_err(|e| format!("seed {seed} query {q}: Tidepool refused {query:?}: {e}"))?;

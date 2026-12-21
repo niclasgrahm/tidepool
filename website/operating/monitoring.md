@@ -24,6 +24,7 @@ read token.
 | `tidepool_table_segments` | gauge | segments, per table |
 | `tidepool_dictionary_bytes` | gauge | memory of the dictionary values |
 | `tidepool_cache_bytes` | gauge | memory of the caches of the query engine |
+| `tidepool_engine_answers_total` | counter | answers of the query engine. `from` is `cache` (a cache had the answer), `shared` (a different query was computing the same answer) or `computed`. |
 | `tidepool_rows_written_total` | counter | rows written or deleted through the ingest API, per table and credential |
 | `tidepool_ingest_requests_total` | counter | ingest requests, per table, operation and status. A table that does not exist is `(none)`. |
 | `tidepool_ingest_refused_total` | counter | ingest requests that the limits of a credential refused, per credential and limit |

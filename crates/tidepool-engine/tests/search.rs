@@ -149,7 +149,7 @@ fn agreed(snapshot: &Snapshot, engine: &Engine, query: &RowsQuery) -> Vec<i64> {
         Err(e) => panic!("rows cached: {e}"),
     };
     assert_eq!(fast, general, "fast and general rows differ");
-    assert_eq!(fast, cached, "fast and cached rows differ");
+    assert_eq!(fast, *cached, "fast and cached rows differ");
     ids(&fast)
 }
 
@@ -280,7 +280,10 @@ fn a_search_is_a_selection_for_every_metric() {
             for (path, answer) in [
                 ("fast", run(snapshot, &query)),
                 ("general", run_general(snapshot, &query)),
-                ("cached", engine.run(snapshot, &query)),
+                (
+                    "cached",
+                    engine.run(snapshot, &query).map(Arc::unwrap_or_clone),
+                ),
             ] {
                 match answer {
                     Ok(answer) => assert_eq!(answer.rows, want, "{path}, `{text}`"),
@@ -350,4 +353,76 @@ fn a_fields_values_are_kept_while_the_tables_they_come_from_are_unchanged() {
     assert!(Arc::ptr_eq(&levels, &values(&after, &level, &none)));
     assert!(!Arc::ptr_eq(&core_levels, &values(&after, &level, &core)));
     assert!(!Arc::ptr_eq(&teams, &values(&after, &team, &none)));
+}
+
+#[test]
+fn join_columns_past_their_budget_go_within_an_epoch_too() {
+    let model = model();
+    let mut store = Store::new(Arc::clone(&model));
+    write(
+        &mut store,
+        "services",
+        Op::Write,
+        r#"[{"key": "api", "team": "core"}, {"key": "web", "team": "front"}]"#,
+    );
+    write(&mut store, "logs", Op::Write, &lines(0, 40));
+    let snapshot = publish(&mut store);
+    let lines_by = |table: &str, name: &str| Query {
+        dimensions: vec![tidepool_engine::Dim::of(field(&model, table, name))],
+        metrics: model.metrics.iter().map(|m| m.id).collect(),
+        ..Query::default()
+    };
+    for (budget, kept) in [(1 << 20, true), (0, false)] {
+        let engine = Engine::new(budget);
+        assert!(engine.run(&snapshot, &lines_by("services", "team")).is_ok());
+        assert!(engine.join_bytes() > 0, "read through the relationship");
+        // nobody publishes: the next question is what finds it too much
+        assert!(engine.run(&snapshot, &lines_by("logs", "level")).is_ok());
+        assert_eq!(engine.join_bytes() > 0, kept);
+    }
+}
+
+#[test]
+fn answers_that_cant_be_brought_up_to_date_are_let_go() {
+    // the same questions, then an epoch that changed their own table or the
+    // one they read through a relationship, then one other question
+    let held = |table: &str, change: &str| {
+        let model = model();
+        let mut store = Store::new(Arc::clone(&model));
+        write(
+            &mut store,
+            "services",
+            Op::Write,
+            r#"[{"key": "api", "team": "core"}, {"key": "web", "team": "front"}]"#,
+        );
+        write(&mut store, "logs", Op::Write, &lines(0, 40));
+        let snapshot = publish(&mut store);
+        let engine = Engine::default();
+        let by = |table: &str, name: &str, from: i64| Query {
+            dimensions: vec![tidepool_engine::Dim::of(field(&model, table, name))],
+            metrics: model.metrics.iter().map(|m| m.id).collect(),
+            selection: Selection(
+                [(
+                    field(&model, "logs", "id"),
+                    Condition::Range {
+                        from: Some(Scalar::Int(from)),
+                        to: None,
+                    },
+                )]
+                .into(),
+            ),
+            ..Query::default()
+        };
+        for from in 0..30 {
+            assert!(engine.run(&snapshot, &by("services", "team", from)).is_ok());
+        }
+        drop(snapshot);
+        write(&mut store, table, Op::Write, change);
+        let snapshot = publish(&mut store);
+        assert!(engine.run(&snapshot, &by("logs", "level", 0)).is_ok());
+        engine.cache_bytes()
+    };
+    let kept = held("logs", &lines(40, 41));
+    let let_go = held("services", r#"[{"key": "web", "team": "core"}]"#);
+    assert!(let_go * 4 < kept, "{let_go} of {kept} bytes left");
 }
