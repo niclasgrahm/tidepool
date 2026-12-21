@@ -6,11 +6,12 @@
 //! alternatives, so states, rows and measures are computed under every
 //! *other* field's selection.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::Value as Json;
 use tidepool_engine::hierarchy::Hierarchy;
-use tidepool_engine::{Condition, Dim, Query, QueryError, Selection};
+use tidepool_engine::{Condition, Dim, Query, QueryError, ResultSet, Selection};
 use tidepool_expr::Scalar;
 use tidepool_model::ir::{FieldRef, Filter};
 use tidepool_protocol::live::{ChosenNode, FilterFrame, FilterValue, TreeNode, ValueState};
@@ -58,8 +59,11 @@ pub(crate) fn list(
     let at = &filter.field;
     let all = state.engine.values(snapshot, at, &Selection::default())?;
     let (others, own) = without(selection, at);
-    let possible = state.engine.values(snapshot, at, &others)?;
-    let rows: HashMap<String, i64> = possible.iter().map(|(v, n)| (token(v), *n)).collect();
+    let possible = if others.0.is_empty() {
+        Arc::clone(&all)
+    } else {
+        state.engine.values(snapshot, at, &others)?
+    };
     let measures = measures(state, snapshot, filter, &others, None)?;
     let selected: BTreeSet<String> = match &own {
         Some(Condition::In(values)) => values.iter().map(token).collect(),
@@ -69,41 +73,67 @@ pub(crate) fn list(
         Some(condition @ Condition::Range { .. }) => condition.matches(value),
         _ => false,
     };
-    let search = window.search.as_ref().map(|s| s.to_lowercase());
-    let values: Vec<FilterValue> = all
-        .iter()
-        .map(|(value, _)| {
-            let key = token(value);
-            let state = if selected.contains(&key) || in_range(value) {
+    // a list can have a million values and show a hundred: everything about
+    // a value but whether it matches is worked out in the window only
+    let shown = |value: &Scalar| {
+        let rows = find(&possible, |(v, _)| v, value).map(|(_, n)| *n);
+        FilterValue {
+            value: json(value),
+            state: if selected.contains(&token(value)) || in_range(value) {
                 ValueState::Selected
-            } else if rows.contains_key(&key) {
+            } else if rows.is_some() {
                 ValueState::Possible
             } else {
                 ValueState::Excluded
-            };
-            FilterValue {
-                value: json(value),
-                state,
-                rows: rows.get(&key).copied().unwrap_or(0),
-                measure: measures
-                    .as_ref()
-                    .map(|m| m.get(&key).cloned().unwrap_or(Json::Null)),
-            }
-        })
-        .filter(|v| matches(search.as_deref(), &v.value))
-        .collect();
-    Ok(FilterFrame {
-        field: name,
-        total: values.len(),
-        offset: window.offset,
-        values: values
-            .into_iter()
+            },
+            rows: rows.unwrap_or(0),
+            measure: measures.as_ref().map(|m| measured(m, value)),
+        }
+    };
+    let window_of = |values: &mut dyn Iterator<Item = &Scalar>| -> Vec<FilterValue> {
+        values
             .skip(window.offset)
             .take(window.limit)
-            .collect(),
+            .map(shown)
+            .collect()
+    };
+    let (total, values) = match &window.search {
+        None => (all.len(), window_of(&mut all.iter().map(|(v, _)| v))),
+        Some(search) => {
+            let search = search.to_lowercase();
+            let found: Vec<&Scalar> = all
+                .iter()
+                .map(|(v, _)| v)
+                .filter(|v| matches(Some(&search), &json(v)))
+                .collect();
+            (found.len(), window_of(&mut found.iter().copied()))
+        }
+    };
+    Ok(FilterFrame {
+        field: name,
+        total,
+        offset: window.offset,
+        values,
         nodes: Vec::new(),
         chosen: Vec::new(),
     })
+}
+
+/// The item whose value (its `key`) is `value`, in items sorted by it as
+/// the engine sorts.
+fn find<'a, T>(sorted: &'a [T], key: impl Fn(&T) -> &Scalar, value: &Scalar) -> Option<&'a T> {
+    let from = sorted.partition_point(|item| key(item).sort_cmp(value).is_lt());
+    // values can be different and yet sort as equals (0.0 and -0.0)
+    let wanted = token(value);
+    sorted[from..]
+        .iter()
+        .take_while(|item| key(item).sort_cmp(value).is_eq())
+        .find(|item| token(key(item)) == wanted)
+}
+
+/// A value's measure in an answer of [`measures`]: null when it has none.
+fn measured(measures: &ResultSet, value: &Scalar) -> Json {
+    find(&measures.rows, |row| &row[0], value).map_or(Json::Null, |row| json(&row[1]))
 }
 
 /// A tree filter's window: the visible nodes, depth first. A node's
@@ -131,15 +161,10 @@ pub(crate) fn tree(
 
     // the nodes that pass the other fields' selections, rolled up: a node
     // is possible when it or anything below it passes
-    let passing: BTreeSet<String> = state
-        .engine
-        .values(snapshot, at, &others)?
-        .iter()
-        .map(|(v, _)| token(v))
-        .collect();
+    let passing = state.engine.values(snapshot, at, &others)?;
     let mut rows: Vec<i64> = nodes
         .iter()
-        .map(|n| i64::from(passing.contains(&token(&n.key))))
+        .map(|n| i64::from(find(&passing, |(v, _)| v, &n.key).is_some()))
         .collect();
     let selected: Vec<bool> = nodes
         .iter()
@@ -172,13 +197,11 @@ pub(crate) fn tree(
 
     // the measure per depth on screen: a ratio isn't the sum of the level
     // below, so each level is grouped by itself
-    let mut measure: HashMap<String, Json> = HashMap::new();
     let depths: BTreeSet<u32> = shown.iter().map(|i| nodes[*i].depth).collect();
-    let mut measured = false;
+    let mut levels: BTreeMap<u32, ResultSet> = BTreeMap::new();
     for depth in depths {
-        if let Some(values) = measures(state, snapshot, filter, &others, Some(depth))? {
-            measured = true;
-            measure.extend(values);
+        if let Some(answer) = measures(state, snapshot, filter, &others, Some(depth))? {
+            levels.insert(depth, answer);
         }
     }
 
@@ -204,7 +227,7 @@ pub(crate) fn tree(
                 inside: inside[i],
                 holds: holds[i],
                 rows: rows[i],
-                measure: measured.then(|| measure.get(&key).cloned().unwrap_or(Json::Null)),
+                measure: levels.get(&node.depth).map(|m| measured(m, &node.key)),
             }
         })
         .collect();
@@ -294,16 +317,16 @@ fn matches(search: Option<&str>, value: &Json) -> bool {
     })
 }
 
-/// The filter's measure per value (by [`token`]) under `others`, grouped
-/// by the field or, for a tree, by each node's ancestor at `level`.
-/// `None` without a measure.
+/// The filter's measure under `others`, grouped by the field or, for a
+/// tree, by each node's ancestor at `level`: rows of (value, measure),
+/// sorted by value. `None` without a measure.
 fn measures(
     state: &AppState,
     snapshot: &Snapshot,
     filter: &Filter,
     others: &Selection,
     level: Option<u32>,
-) -> Result<Option<HashMap<String, Json>>, QueryError> {
+) -> Result<Option<ResultSet>, QueryError> {
     let Some(metric) = filter.measure else {
         return Ok(None);
     };
@@ -320,24 +343,14 @@ fn measures(
     // only what can change the answer: sessions that differ elsewhere
     // share it
     let relevant = tidepool_engine::relevant(snapshot, &query)?;
-    let answer = state.engine.run(
-        snapshot,
-        &Query {
-            selection: relevant,
-            ..query
-        },
-    )?;
-    Ok(Some(
-        answer
-            .rows
-            .iter()
-            .filter_map(|row| match row.as_slice() {
-                // a level's NULL group is the nodes not that deep: no node's;
-                // a list's NULL is one of its values
-                [value, _] if value.is_null() && level.is_some() => None,
-                [value, measure] => Some((token(value), json(measure))),
-                _ => None,
-            })
-            .collect(),
-    ))
+    state
+        .engine
+        .run(
+            snapshot,
+            &Query {
+                selection: relevant,
+                ..query
+            },
+        )
+        .map(Some)
 }

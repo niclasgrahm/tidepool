@@ -290,3 +290,64 @@ fn a_search_is_a_selection_for_every_metric() {
         }
     }
 }
+
+#[test]
+fn a_fields_values_are_kept_while_the_tables_they_come_from_are_unchanged() {
+    let model = model();
+    let mut store = Store::new(Arc::clone(&model));
+    write(
+        &mut store,
+        "services",
+        Op::Write,
+        r#"[{"key": "api", "team": "core"}, {"key": "web", "team": "front"}]"#,
+    );
+    write(&mut store, "logs", Op::Write, &lines(0, 40));
+    let engine = Engine::default();
+    let values = |snapshot: &Snapshot, at: &FieldRef, selection: &Selection| {
+        let kept = match engine.values(snapshot, at, selection) {
+            Ok(kept) => kept,
+            Err(error) => panic!("{error:?}"),
+        };
+        match tidepool_engine::values(snapshot, at, selection) {
+            Ok(fresh) => assert_eq!(*kept, fresh),
+            Err(error) => panic!("{error:?}"),
+        }
+        kept
+    };
+    let level = field(&model, "logs", "level");
+    let team = field(&model, "services", "team");
+    let none = Selection::default();
+    let core = Selection(
+        [(
+            team.clone(),
+            Condition::In(vec![Scalar::String("core".into())]),
+        )]
+        .into(),
+    );
+    let before = publish(&mut store);
+    let [levels, core_levels, teams] = [(&level, &none), (&level, &core), (&team, &none)]
+        .map(|(at, selection)| values(&before, at, selection));
+    // a selection on a table this one can't reach changes nothing here, so
+    // it's the same question
+    let errors = Selection(
+        [(
+            level.clone(),
+            Condition::In(vec![Scalar::String("error".into())]),
+        )]
+        .into(),
+    );
+    assert!(Arc::ptr_eq(&teams, &values(&before, &team, &errors)));
+
+    // a service moves team: the lines per level are the same ones, those of
+    // the core team aren't
+    write(
+        &mut store,
+        "services",
+        Op::Write,
+        r#"[{"key": "web", "team": "core"}]"#,
+    );
+    let after = publish(&mut store);
+    assert!(Arc::ptr_eq(&levels, &values(&after, &level, &none)));
+    assert!(!Arc::ptr_eq(&core_levels, &values(&after, &level, &core)));
+    assert!(!Arc::ptr_eq(&teams, &values(&after, &team, &none)));
+}

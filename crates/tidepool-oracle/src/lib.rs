@@ -250,7 +250,9 @@ pub fn check_seed(seed: u64, queries: usize) -> Result<usize, String> {
                 ),
                 (
                     "cached values",
-                    cached.values(snapshot, &at, &engine.selection),
+                    cached
+                        .values(snapshot, &at, &engine.selection)
+                        .map(|v| v.to_vec()),
                 ),
             ] {
                 let ours = ours.map_err(|e| format!("seed {seed} query {q}: {e}"))?;
@@ -755,6 +757,22 @@ fn replay(seed: u64, history: &[Snapshot], queries: &[Query]) -> Result<(), Stri
                 return Err(format!(
                     "seed {seed} snapshot {e} (epoch {}) query {q}: the cached engine differs\nquery: {query:?}\nuncached: {fresh:?}\ncached: {reused:?}",
                     snapshot.epoch
+                ));
+            }
+            // the filter list of the first dimension's field, kept from
+            // snapshot to snapshot while its tables are unchanged
+            let Some(dim) = query.dimensions.first() else {
+                continue;
+            };
+            let fresh = tidepool_engine::values(snapshot, &dim.field, &query.selection)
+                .map_err(|err| format!("seed {seed}: {err}"))?;
+            let reused = cached
+                .values(snapshot, &dim.field, &query.selection)
+                .map_err(|err| format!("seed {seed}: {err}"))?;
+            if format!("{fresh:?}") != format!("{reused:?}") {
+                return Err(format!(
+                    "seed {seed} snapshot {e} (epoch {}) query {q}: the cached values of {:?} differ\nselection: {:?}\nuncached: {fresh:?}\ncached: {reused:?}",
+                    snapshot.epoch, dim.field, query.selection
                 ));
             }
         }
