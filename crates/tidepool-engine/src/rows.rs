@@ -18,9 +18,8 @@ use tidepool_store::Snapshot;
 use tidepool_store::store::TableSnapshot;
 
 use crate::cache::Caches;
-use crate::derived::DerivedDict;
 use crate::exec;
-use crate::fast::{self, MORSEL, Map, Prepared, Scratch, Task};
+use crate::fast::{self, MORSEL, Prepared, Scratch, Task};
 use crate::plan::{self, AnchorPlan};
 use crate::query::{QueryError, ResultColumn, ResultSet, Role, Selection};
 
@@ -48,8 +47,8 @@ pub(crate) struct Kept {
     /// The scan reached the oldest row: no passing row below `high` is
     /// left out.
     exhausted: bool,
-    maps: Vec<Option<Arc<Map>>>,
-    derived: Vec<Option<Arc<DerivedDict>>>,
+    /// What its conditions read related and derived values through.
+    inputs: fast::Inputs,
 }
 
 impl Kept {
@@ -268,8 +267,7 @@ fn found(
         Some(prepared) => Scan::Fast(prepared),
         None => Scan::General(exec::Rows::new(model, snapshot, scanned, caches)?),
     };
-    let (Some(caches), Scan::Fast(prepared), Some((maps, derived))) = (caches, &scan, inputs)
-    else {
+    let (Some(caches), Scan::Fast(prepared), Some(inputs)) = (caches, &scan, inputs) else {
         return Some(newest(&scan, table, 0, limit).0);
     };
 
@@ -278,10 +276,7 @@ fn found(
     // brought up to date: new rows in front, kept ones that are gone left
     // out, as long as that leaves the limit or every row there is
     let updated = caches.take_rows(&key).and_then(|kept| {
-        if kept.epoch > snapshot.epoch
-            || kept.high > high
-            || !prepared.same_reads(&kept.maps, &kept.derived)
-        {
+        if kept.epoch > snapshot.epoch || kept.high > high || !prepared.same_reads(&kept.inputs) {
             return None;
         }
         let (mut rows, _) = newest(&scan, table, kept.high, limit);
@@ -305,8 +300,7 @@ fn found(
             high,
             rows: rows.clone(),
             exhausted,
-            maps,
-            derived,
+            inputs,
         },
     );
     Some(rows)

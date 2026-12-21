@@ -9,7 +9,9 @@
 //! entry whose source is gone is dead, and dead entries are swept.
 //!
 //! - **Relationship maps**: a related table's values by its key (`Map`),
-//!   per path and column. Rebuilt only when a table on the path changes.
+//!   per path and column. Rebuilt only when a table on the path changes,
+//!   or, over a single relationship, brought up to date with the rows that
+//!   came and went.
 //! - **Join columns**: those values materialized per anchor row, in
 //!   morsel-sized chunks filled the first time a scan reads them. Reading a
 //!   related field then costs one sequential byte (or two) per row, instead
@@ -20,6 +22,9 @@
 //!   rows that one found.
 //! - **Values** of a field with their rows, as filter lists show them, per
 //!   selection: while every table they are computed from is unchanged.
+//! - **Morsel bounds**: the min and max of an integer column per morsel of
+//!   one segment, noted as a condition reads it, so the next range over a
+//!   column that rises with time skips what it can't match.
 //! - **Results**, per epoch: a selection toggled back is answered at once.
 //! - **Anchor answers**, brought up to date from epoch to epoch by one query
 //!   at a time ([`AnchorTurn`]).
@@ -34,7 +39,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use tidepool_expr::{Expr, Scalar};
 use tidepool_model::ir::Model;
 use tidepool_store::dict::DictSnapshot;
-use tidepool_store::store::{ColumnLayout, DictId, SegmentData, TableSnapshot};
+use tidepool_store::store::{ColumnLayout, DictId, SegmentData, SegmentView, TableSnapshot};
 
 use crate::derived::DerivedDict;
 use crate::flight::may_wait;
@@ -42,7 +47,7 @@ use crate::lru::Lru;
 use crate::text::Needle;
 use crate::values::Values;
 
-use crate::fast::{Incremental, MORSEL, Map};
+use crate::fast::{Incremental, MORSEL, Map, Seen};
 use crate::query::ResultSet;
 
 /// Codes of one morsel of a join column, as narrow as the map's.
@@ -170,6 +175,45 @@ impl Drop for TextHits {
     }
 }
 
+/// Smallest and largest non-NULL value of an integer column per morsel of
+/// one segment, noted by the first scan that decodes the morsel whole. A
+/// morsel of NULLs only is [`Zone::Nulls`].
+pub(crate) struct Zones {
+    chunks: Box<[OnceLock<Zone>]>,
+}
+
+/// What one morsel of an integer column holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Zone {
+    Nulls,
+    /// Values from the first to the second, both held.
+    Between(i64, i64),
+}
+
+/// Segments' morsel bounds by (segment, column).
+type ZoneEntries = HashMap<(usize, usize), (Weak<SegmentData>, Arc<Zones>)>;
+
+impl Zones {
+    fn new(rows: usize) -> Self {
+        Self {
+            chunks: (0..rows.div_ceil(MORSEL))
+                .map(|_| OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// The bounds of the morsel from `start`, if they were noted.
+    pub(crate) fn get(&self, start: usize) -> Option<Zone> {
+        self.chunks.get(start / MORSEL)?.get().copied()
+    }
+
+    pub(crate) fn note(&self, start: usize, bounds: impl FnOnce() -> Zone) {
+        if let Some(chunk) = self.chunks.get(start / MORSEL) {
+            chunk.get_or_init(bounds);
+        }
+    }
+}
+
 /// Identifies a relationship map: the tables along the path (by identity),
 /// the foreign-key column of each hop, and the target column.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -180,6 +224,19 @@ pub(crate) struct MapKey {
     /// The derived field the values are mapped through, if any.
     pub variant: String,
 }
+
+/// The newest map of a path, whatever its tables were then. Those of one
+/// hop can grow into the next.
+struct Latest {
+    /// A model change can rebuild dictionaries, and so change codes.
+    model: Weak<Model>,
+    map: Arc<Map>,
+    seen: Arc<Seen>,
+}
+
+/// What stays the same when a related table changes: the table, the
+/// foreign-key column, the target column and the derived field.
+type LatestKey = (tidepool_model::ir::TableId, Vec<usize>, usize, String);
 
 struct MapEntry {
     tables: Vec<Weak<TableSnapshot>>,
@@ -227,7 +284,11 @@ struct Inner {
     /// Text hits by (segment, column, folded needle).
     texts: HashMap<TextKey, TextEntry>,
     maps: HashMap<MapKey, MapEntry>,
+    /// Maps to bring up to date when their table has changed.
+    latest: HashMap<LatestKey, Latest>,
     joins: HashMap<(usize, usize), JoinEntry>,
+    /// Morsel bounds by (segment, column).
+    zones: ZoneEntries,
     /// Hierarchies' trees, by their table's identity.
     hierarchies: HashMap<usize, HierarchyEntry>,
     /// The general path's key indexes, by their table's identity.
@@ -348,12 +409,17 @@ impl Caches {
 
     /// The map for `tables` (every table on the path, anchor excluded),
     /// built by `build` unless a live one is cached.
+    /// When only the table's rows changed since the last one was, `grow` is
+    /// asked to bring that one up to date first.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn map(
         &self,
+        model: &Arc<Model>,
         tables: &[&Arc<TableSnapshot>],
         hops: Vec<usize>,
         column: usize,
         variant: &str,
+        grow: impl FnOnce(&Map, &Seen) -> Option<Map>,
         build: impl FnOnce() -> Option<Map>,
     ) -> Option<Arc<Map>> {
         let key = MapKey {
@@ -372,8 +438,29 @@ impl Caches {
             return Some(Arc::clone(&entry.map));
         }
         // built outside the lock: other queries go on meanwhile
-        let map = Arc::new(build()?);
-        self.lock().maps.insert(
+        let [table, ..] = tables else { return None };
+        let latest = (table.id, key.hops.clone(), column, key.variant.clone());
+        let known = self
+            .lock()
+            .latest
+            .get(&latest)
+            .filter(|l| l.model.upgrade().is_some_and(|m| Arc::ptr_eq(&m, model)))
+            .map(|l| (Arc::clone(&l.map), Arc::clone(&l.seen)));
+        let grown = known.and_then(|(map, seen)| grow(&map, &seen));
+        let map = Arc::new(match grown {
+            Some(map) => map,
+            None => build()?,
+        });
+        let mut inner = self.lock();
+        inner.latest.insert(
+            latest,
+            Latest {
+                model: Arc::downgrade(model),
+                map: Arc::clone(&map),
+                seen: Arc::new(Seen::new(table)),
+            },
+        );
+        inner.maps.insert(
             key,
             MapEntry {
                 tables: tables.iter().map(|t| Arc::downgrade(t)).collect(),
@@ -486,6 +573,30 @@ impl Caches {
             },
         );
         column
+    }
+
+    /// The morsel bounds of integer column `column`, per segment; empty
+    /// until scanned.
+    pub(crate) fn zones(&self, segments: &[SegmentView], column: usize) -> Vec<Arc<Zones>> {
+        let mut inner = self.lock();
+        segments
+            .iter()
+            .map(|view| {
+                let key = (address(&view.data), column);
+                if let Some((segment, zones)) = inner.zones.get(&key)
+                    && segment
+                        .upgrade()
+                        .is_some_and(|s| Arc::ptr_eq(&s, &view.data))
+                {
+                    return Arc::clone(zones);
+                }
+                let zones = Arc::new(Zones::new(view.data.rows as usize));
+                inner
+                    .zones
+                    .insert(key, (Arc::downgrade(&view.data), Arc::clone(&zones)));
+                zones
+            })
+            .collect()
     }
 
     /// The hits of `needle` in column `column` of `segment`, empty until
@@ -603,12 +714,19 @@ impl Caches {
         inner
             .joins
             .retain(|_, e| e.segment.strong_count() > 0 && e.map.strong_count() > 0);
+        inner.zones.retain(|_, (s, _)| s.strong_count() > 0);
+        inner.latest.retain(|_, l| l.model.strong_count() > 0);
         inner.hierarchies.retain(|_, e| e.table.strong_count() > 0);
         inner.key_indexes.retain(|_, (t, _)| t.strong_count() > 0);
         inner.values.retain(ValuesEntry::live);
-        // an answer built with a map that was replaced can't be brought up
-        // to date, and would keep the map
-        let maps: HashSet<usize> = inner.maps.values().map(|e| address(&e.map)).collect();
+        // an answer is brought up to date from the map in use or the last
+        // one before it; with an older one it would only keep that alive
+        let maps: HashSet<usize> = inner
+            .maps
+            .values()
+            .map(|e| address(&e.map))
+            .chain(inner.latest.values().map(|l| address(&l.map)))
+            .collect();
         inner
             .anchors
             .retain(|kept| kept.maps().all(|map| maps.contains(&address(map))));

@@ -183,7 +183,8 @@ One writer thread owns the `Store`; everything else reads immutable
 - **Segments** are immutable once published; deletes are a copy-on-write
   `RoaringBitmap` beside each one, and `version` changes whenever it does.
   Anything cached about a segment (M4) is keyed by its version.
-- **Row ids never change** (sealing keeps them), so the primary-key index
+- **Row ids never change** (sealing keeps them, merging small segments
+  too, and a segment dropped because every row was deleted leaves a gap), so the primary-key index
   points at rows forever. Primary-key columns are dictionary-encoded, which
   the model enforces, so a single-column key is a dense array by code.
 - **An upsert equal to the stored row is skipped**: not written, not
@@ -284,12 +285,15 @@ change to `auth`, `listen` or `agents` is class `security`
   every value into a `Scalar` and evaluates expressions; slow, always right.
   `fast.rs` takes any anchor plan whose values are plain columns
   (dictionary codes, i64, f64) or derived fields over one dictionary column,
-  and whose aggregates are simple. It works on 16K-row morsels in parallel
+  and whose aggregates are simple, or over arithmetic
+  (`compute.rs`: `+ - * / %` a morsel at a time, with `eval`'s answers). It works on 16K-row morsels in parallel
   with branch-free selection vectors (about half the rows pass a typical
   selection, the worst case for a predicted branch), follows relationships
   through arrays indexed by foreign-key code (`scatter`/`follow`), tests
   dictionary conditions once per code, and uses dense group ids when every
-  dimension is a code. `COUNT(DISTINCT code)` sets bits in a group × code
+  dimension is a code. Otherwise groups are hashed keys, but looked up
+  once per *cell* of a morsel (`Cells`: a day of a month chart, say), not
+  per row. `COUNT(DISTINCT code)` sets bits in a group × code
   bitset: per thread when small, shared and bucketed by range when not, and
   with any dimension the counted key itself determines folded out
   (`Folded`). `prepare` returning `None` means "use the general path";
@@ -322,6 +326,13 @@ change to `auth`, `listen` or `agents` is class `security`
   query at a time (`AnchorTurn`). A rayon worker never waits
   (`may_wait`): it computes its own. An error or a panic lets the waiting
   ones go on.
+
+- **Skipping** (`Prepared::skips`): a condition on one of the anchor's own
+  integer, time or dictionary columns rules out segments by the min and max
+  stored when they were sealed (`ColumnData::range`), and morsels by those a
+  scan noted (`cache::Zones`). `select` then leaves no rows, and `scan`
+  returns before decoding anything. A new kind of `Test` skips nothing until
+  `outside` knows it.
 
 - **Both ways** (`assoc.rs`, `filter_direction: both`): before planning,
   each anchor's selection gets one `Condition::Set` per relationship into a
@@ -375,7 +386,11 @@ change to `auth`, `listen` or `agents` is class `security`
   the deleted rows it accounted for. The next epoch scans only appended
   rows, and takes deleted ones back out when every aggregate can
   (count/sum/avg); otherwise, or when a related table changed, it
-  recomputes. Row ids never change, so sealing costs nothing here.
+  recomputes. "Changed" is what a counted row could see: a
+  relationship map that only says something new about keys the anchor's
+  dictionary didn't have yet (a new customer) keeps the answer
+  (`Map::agrees`), and the map itself is grown from the last one
+  (`Map::grown`). Row ids never change, so sealing costs nothing here.
 
 Over HTTP, `POST /v1/query` (`tidepool-server::query`) resolves the semantic
 layer's names (`dataset.field`, metric names, with did-you-mean errors),

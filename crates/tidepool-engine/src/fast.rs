@@ -17,8 +17,12 @@
 //! - **text searches** on plain string columns run over the segment's byte
 //!   arena a morsel at a time (`crate::text`), their hits cached per segment.
 //!
+//! - **computed arguments** (`SUM(quantity * amount)`) are arithmetic over
+//!   whole morsels (`crate::compute`).
+//!
 //! [`prepare`] decides whether a plan qualifies; anything it can't do (derived
-//! fields, computed arguments, `SUM(DISTINCT …)`, plain-string columns read
+//! fields over several columns, arguments other than arithmetic,
+//! `SUM(DISTINCT …)`, plain-string columns read
 //! for anything but a search) falls back to the general path. The oracle runs with the fast path both on and
 //! off, so both stay checked against DuckDB.
 
@@ -42,7 +46,8 @@ use tidepool_store::dict::{DictSnapshot, DictValue};
 use tidepool_store::store::{ColumnLayout, SegmentView, Snapshot, TableSnapshot};
 use tidepool_store::value::{Storage, Value};
 
-use crate::cache::{Caches, JoinColumn, Narrow, TextHits};
+use crate::cache::{Caches, JoinColumn, Narrow, TextHits, Zone, Zones};
+use crate::compute::{Column, Compute, Leaf};
 use crate::derived::DerivedDict;
 use crate::exec::scalar;
 use crate::plan::{AnchorPlan, Target};
@@ -84,6 +89,9 @@ struct Read<'s> {
     /// A time read moved by a `time_offset` (dates as days, timestamps as
     /// microseconds), applied as values are loaded.
     shift: Option<Shift>,
+    /// Codes `column`'s dictionary has when it's a foreign key followed,
+    /// NULL included.
+    keys: usize,
 }
 
 impl Read<'_> {
@@ -116,8 +124,8 @@ pub(crate) struct Prepared<'s> {
     reads: Vec<Read<'s>>,
     /// (read, truncation) per dimension.
     dims: Vec<(usize, Option<Part>)>,
-    /// Per condition: its read and its test.
-    conditions: Vec<(usize, Test)>,
+    /// Per condition: its read, its test, and what it can skip by.
+    conditions: Vec<(usize, Test, Bounds)>,
     aggs: Vec<Agg>,
     /// Dense group ids: the code space of each dimension.
     dense: Option<Vec<usize>>,
@@ -139,10 +147,58 @@ enum Test {
     },
 }
 
+/// What tells, without reading them, that no row of some segment or morsel
+/// passes a condition on one of the anchor's own columns.
+enum Bounds {
+    None,
+    /// Integers: the segment's min and max, and with caches each morsel's.
+    Ints(Option<Vec<Arc<Zones>>>),
+    /// The codes that pass, ascending, against the segment's min and max.
+    Codes(Vec<u32>),
+}
+
+/// An IN list is compared with a zone's bounds value by value up to this
+/// many; longer ones are left to the scan.
+const SKIP_IN: usize = 64;
+
+/// Whether no integer in `min..=max` passes `test`.
+fn outside(test: &Test, (min, max): (i64, i64)) -> bool {
+    match test {
+        Test::IntRange(from, to) => from.is_some_and(|f| max < f) || to.is_some_and(|t| min >= t),
+        Test::IntIn(set) => set.len() <= SKIP_IN && !set.iter().any(|v| (min..=max).contains(v)),
+        _ => false,
+    }
+}
+
+/// The smallest and largest non-NULL value.
+fn bounds_of(values: &[i64], nulls: &[bool]) -> Zone {
+    let (min, max) =
+        values
+            .iter()
+            .zip(nulls)
+            .fold((i64::MAX, i64::MIN), |(min, max), (v, null)| {
+                if *null {
+                    (min, max)
+                } else {
+                    (min.min(*v), max.max(*v))
+                }
+            });
+    if min <= max {
+        Zone::Between(min, max)
+    } else {
+        Zone::Nulls
+    }
+}
+
 struct Agg {
     func: AggFunc,
     distinct: bool,
+    /// The read it aggregates; `None` for `COUNT(*)` and computed arguments.
     arg: Option<usize>,
+    /// Arithmetic over reads, computed for the rows that count.
+    computed: Option<Compute>,
+    /// The read `ARG_MAX`/`ARG_MIN` choose a row by.
+    by: Option<usize>,
     /// FILTER over one dictionary-coded read: (read, pass by final code).
     filter: Option<(usize, Vec<bool>)>,
     ty: Type,
@@ -227,6 +283,27 @@ fn code_space(read: &Read) -> usize {
     match &read.derived {
         Some(derived) => derived.values.len(),
         None => read.dict.map_or(1, |d| d.len() as usize + 1),
+    }
+}
+
+/// Most codes `ARG_MAX`/`ARG_MIN` sort to compare by; past it, comparing
+/// the values themselves (the general path) is no slower.
+const RANKED: usize = 1 << 20;
+
+/// What a read gives a computed argument, if it's a number.
+fn leaf(read: &Read) -> Option<Leaf> {
+    match read.kind {
+        Kind::Ints => match read.layout.column_type {
+            ColumnType::Int32 | ColumnType::Int64 => Some(Leaf::Stored(Type::Int)),
+            ColumnType::Decimal { scale, .. } => Some(Leaf::Stored(Type::Decimal(scale))),
+            _ => None,
+        },
+        Kind::Floats => Some(Leaf::Stored(Type::Float)),
+        Kind::Codes => matches!(read.ty, Type::Int | Type::Float | Type::Decimal(_)).then(|| {
+            let codes = (0..code_space(read)).map(|c| u32::try_from(c).unwrap_or(0));
+            Leaf::Coded(read.ty, codes.map(|c| read.code_value(c)).collect())
+        }),
+        Kind::Text => None,
     }
 }
 
@@ -327,13 +404,36 @@ pub(crate) fn prepare<'s>(
                             .map(|hop| snapshot.tables.get(&hop.to))
                             .collect::<Option<Vec<_>>>()?;
                         let hops = access.path.iter().map(|h| h.fk_column).collect();
-                        caches.map(&tables, hops, target_column, &variant, build)?
+                        // one hop, and the values as stored: what a map of
+                        // the table as it was says of rows that are still
+                        // there needn't be read again
+                        let grow = |old: &Map, seen: &Seen| {
+                            if access.path.len() != 1 || derived.as_ref().is_some_and(|d| d.fixed) {
+                                return None;
+                            }
+                            let key = key_column(model, target_table)?;
+                            old.grown(seen, target, key, target_column, derived.as_deref())
+                        };
+                        caches.map(
+                            &snapshot.model,
+                            &tables,
+                            hops,
+                            target_column,
+                            &variant,
+                            grow,
+                            build,
+                        )?
                     }
                     None => Arc::new(build()?),
                 };
                 (first.fk_column, Some(map))
             }
         };
+        let keys = snapshot
+            .table(plan.table)
+            .and_then(|t| t.layouts.get(column)?.dict)
+            .and_then(|d| snapshot.dicts.get(&d))
+            .map_or(1, |d| d.len() as usize + 1);
         // related codes are worth materializing per anchor row
         let joined = match (caches, &gathered) {
             (Some(caches), Some(map)) if map.is_codes() => {
@@ -367,6 +467,7 @@ pub(crate) fn prepare<'s>(
             layout,
             dict,
             shift: access.shift.map(|s| s.by),
+            keys,
         });
     }
 
@@ -434,12 +535,27 @@ pub(crate) fn prepare<'s>(
                 },
                 Kind::Floats => Test::Floats(condition.clone()),
             };
-            Some((*access, test))
+            let own = read.gathered.is_none() && read.derived.is_none() && read.shift.is_none();
+            let bounds = match &test {
+                Test::IntRange(..) | Test::IntIn(_) if own => Bounds::Ints(caches.and_then(|c| {
+                    let anchor = snapshot.table(plan.table)?;
+                    Some(c.zones(&anchor.segments, read.column))
+                })),
+                Test::Codes(pass) if own => Bounds::Codes(
+                    pass.iter()
+                        .enumerate()
+                        .filter(|(_, pass)| **pass)
+                        .filter_map(|(code, _)| u32::try_from(code).ok())
+                        .collect(),
+                ),
+                _ => Bounds::None,
+            };
+            Some((*access, test, bounds))
         })
         .collect::<Option<Vec<_>>>()?;
     // searches last: they cost the most per row, so the cheaper tests
     // leave them fewer rows
-    conditions.sort_by_key(|(_, test)| matches!(test, Test::Text { .. }));
+    conditions.sort_by_key(|(_, test, _)| matches!(test, Test::Text { .. }));
 
     let mut aggs = Vec::new();
     for agg in &plan.aggs {
@@ -449,7 +565,12 @@ pub(crate) fn prepare<'s>(
             return None;
         }
         let call = &agg.call;
-        let arg = match &call.arg {
+        let (arg, computed) = match &call.arg {
+            None => (None, None),
+            Some(Expr::Column { slot, .. }) => (Some(*slot as usize), None),
+            Some(expr) => (None, Some(Compute::new(expr, &|read| leaf(&reads[read]))?)),
+        };
+        let by = match &call.by {
             None => None,
             Some(Expr::Column { slot, .. }) => Some(*slot as usize),
             Some(_) => return None,
@@ -460,6 +581,24 @@ pub(crate) fn prepare<'s>(
             return None;
         }
         let ok = match (call.func, call.distinct, arg_kind) {
+            _ if computed.is_some() => computed.as_ref().is_some_and(|c| {
+                !call.distinct
+                    && match call.func {
+                        AggFunc::Count | AggFunc::Avg => true,
+                        AggFunc::Sum => call.ty == c.ty,
+                        _ => false,
+                    }
+            }),
+            (AggFunc::ArgMax | AggFunc::ArgMin, false, Some(_)) => {
+                [arg, by].into_iter().all(|read| {
+                    read.map(|r| &reads[r]).is_some_and(|r| match r.kind {
+                        Kind::Text => false,
+                        // compared by rank, which takes sorting the dictionary
+                        Kind::Codes => code_space(r) <= RANKED,
+                        Kind::Ints | Kind::Floats => true,
+                    })
+                })
+            }
             (AggFunc::CountStar, _, _) => true,
             (AggFunc::Count, _, Some(_)) => true,
             (AggFunc::Sum, false, Some(Kind::Ints)) => {
@@ -523,6 +662,8 @@ pub(crate) fn prepare<'s>(
             func: call.func,
             distinct: call.distinct,
             arg,
+            computed,
+            by,
             filter,
             ty: call.ty,
             fraction: call.fraction,
@@ -643,6 +784,117 @@ pub(crate) struct Map {
     missing: u32,
 }
 
+/// The rows of a table a map was built from: enough to tell which have come
+/// and gone since (row ids never change).
+pub(crate) struct Seen {
+    high: u64,
+    /// Each segment's delete bitmap, by its first row id.
+    deletes: Vec<Was>,
+}
+
+/// What changed in a table since it was [`Seen`]: by segment, the rows
+/// deleted, and the first row that is new.
+struct Changes {
+    deleted: Vec<(usize, Vec<u32>)>,
+    added: Vec<(usize, usize)>,
+}
+
+impl Seen {
+    pub(crate) fn new(table: &TableSnapshot) -> Self {
+        Self {
+            high: end(table),
+            deletes: table
+                .segments
+                .iter()
+                .map(|v| (v.data.start, v.data.rows, Arc::clone(&v.deletes)))
+                .collect(),
+        }
+    }
+
+    /// `None` when rows that were there are gone without a trace, or more
+    /// than a quarter of the table changed.
+    fn changes(&self, now: &TableSnapshot) -> Option<Changes> {
+        let mut changes = Changes {
+            deleted: Vec::new(),
+            added: Vec::new(),
+        };
+        let mut work = 0u64;
+        for (s, view) in now.segments.iter().enumerate() {
+            let (start, rows) = (view.data.start, u64::from(view.data.rows));
+            let from = self.high.saturating_sub(start).min(rows);
+            if from < rows {
+                work += rows - from;
+                changes.added.push((s, usize::try_from(from).ok()?));
+            }
+            if from == 0 || view.deletes.is_empty() {
+                continue;
+            }
+            // the bitmaps its rows had, one or (sealed since) several
+            let mut gone = (*view.deletes).clone();
+            gone.remove_range(u32::try_from(from).unwrap_or(u32::MAX)..);
+            let first = self
+                .deletes
+                .partition_point(|(at, n, _)| at + u64::from(*n) <= start);
+            for (at, _, before) in &self.deletes[first..] {
+                if *at >= start + rows {
+                    break;
+                }
+                if *at == start {
+                    gone -= &**before;
+                } else {
+                    for row in before.iter() {
+                        let id = at + u64::from(row);
+                        if let Ok(row) = u32::try_from(id.saturating_sub(start)) {
+                            gone.remove(row);
+                        }
+                    }
+                }
+            }
+            if !gone.is_empty() {
+                work += gone.len();
+                changes.deleted.push((s, gone.into_iter().collect()));
+            }
+        }
+        let was: u64 = self.deletes.iter().map(|(_, n, _)| u64::from(*n)).sum();
+        (self.high <= end(now) && all_accounted(&self.deletes, now) && work <= was / 4 + 16)
+            .then_some(changes)
+    }
+}
+
+/// A segment as it was: its first row id, its rows, and its deletes.
+type Was = (u64, u32, Arc<RoaringBitmap>);
+
+/// Whether every one of `was` is still in `now`, perhaps within a larger
+/// segment, or held only rows already known to be deleted: the store lets
+/// go of segments with no rows left.
+fn all_accounted(was: &[Was], now: &TableSnapshot) -> bool {
+    was.iter().all(|(start, rows, deletes)| {
+        let at = now
+            .segments
+            .partition_point(|s| s.data.start + u64::from(s.data.rows) <= *start);
+        now.segments.get(at).is_some_and(|s| s.data.start <= *start)
+            || deletes.len() == u64::from(*rows)
+    })
+}
+
+/// Whether `view` is just as it was in `was` (in row id order).
+fn unchanged(was: &[Was], view: &SegmentView) -> bool {
+    let at = was.partition_point(|(start, ..)| *start < view.data.start);
+    was.get(at).is_some_and(|(start, rows, deletes)| {
+        *start == view.data.start && *rows == view.data.rows && Arc::ptr_eq(deletes, &view.deletes)
+    })
+}
+
+/// The row id after a table's last.
+fn end(table: &TableSnapshot) -> u64 {
+    table
+        .segments
+        .iter()
+        .map(|v| v.data.start + u64::from(v.data.rows))
+        .max()
+        .unwrap_or(0)
+}
+
 enum MapData {
     Codes8(Vec<u8>),
     Codes16(Vec<u16>),
@@ -688,6 +940,143 @@ impl Map {
             }
             MapData::Values(_) => Narrow::U32(Box::new([])),
         }
+    }
+
+    /// Whether this map and `old` give the same value for the first `keys`
+    /// codes.
+    fn agrees(&self, old: &Self, keys: usize) -> bool {
+        fn same<T: Copy + PartialEq>(a: &[T], b: &[T], keys: usize, missing: (T, T)) -> bool {
+            let both = keys.min(a.len()).min(b.len());
+            // past the end of one, or of both
+            a[..both] == b[..both]
+                && (both..keys.min(a.len().max(b.len()))).all(|c| {
+                    a.get(c).copied().unwrap_or(missing.0) == b.get(c).copied().unwrap_or(missing.1)
+                })
+        }
+        if std::ptr::eq(self, old) {
+            return true;
+        }
+        if self.missing != old.missing {
+            return false;
+        }
+        match (&self.data, &old.data) {
+            (MapData::Codes8(a), MapData::Codes8(b)) => {
+                let missing = u8::try_from(self.missing).unwrap_or(0);
+                same(a, b, keys, (missing, missing))
+            }
+            (MapData::Codes16(a), MapData::Codes16(b)) => {
+                let missing = u16::try_from(self.missing).unwrap_or(0);
+                same(a, b, keys, (missing, missing))
+            }
+            (MapData::Values(Values::Ints(a, n)), MapData::Values(Values::Ints(b, m))) => {
+                // a NULL's placeholder is always 0
+                same(a, b, keys, (0, 0)) && same(n, m, keys, (true, true))
+            }
+            (MapData::Values(Values::Floats(a, n)), MapData::Values(Values::Floats(b, m))) => {
+                same(a, b, keys, (0.0, 0.0)) && same(n, m, keys, (true, true))
+            }
+            // codes, perhaps wider than they were
+            _ => {
+                self.is_codes()
+                    && old.is_codes()
+                    && (0..keys.min(self.len().max(old.len()))).all(|c| self.code(c) == old.code(c))
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.data {
+            MapData::Codes8(m) => m.len(),
+            MapData::Codes16(m) => m.len(),
+            MapData::Values(Values::Codes(m)) => m.len(),
+            MapData::Values(Values::Ints(m, _)) => m.len(),
+            MapData::Values(Values::Floats(m, _)) => m.len(),
+        }
+    }
+
+    /// This map, of `column` by `key` over the rows of `seen`, brought up to
+    /// date with `now`: only the rows deleted and appended since are read.
+    /// `None` when that isn't all that changed, or it isn't worth it.
+    fn grown(
+        &self,
+        seen: &Seen,
+        now: &TableSnapshot,
+        key: usize,
+        column: usize,
+        derived: Option<&DerivedDict>,
+    ) -> Option<Self> {
+        let changes = seen.changes(now)?;
+        let to = |code: u32| match derived {
+            Some(d) => d.map.get(code as usize).copied().unwrap_or(0),
+            None => code,
+        };
+        // a missing row's code can't have changed, or every key would have
+        if self.is_codes() && self.missing != to(0) {
+            return None;
+        }
+        let mut values = match &self.data {
+            MapData::Codes8(m) => Values::Codes(m.iter().map(|c| u32::from(*c)).collect()),
+            MapData::Codes16(m) => Values::Codes(m.iter().map(|c| u32::from(*c)).collect()),
+            MapData::Values(Values::Codes(m)) => Values::Codes(m.clone()),
+            MapData::Values(Values::Ints(v, n)) => Values::Ints(v.clone(), n.clone()),
+            MapData::Values(Values::Floats(v, n)) => Values::Floats(v.clone(), n.clone()),
+        };
+        let kind = match &values {
+            Values::Codes(_) => Kind::Codes,
+            Values::Ints(..) => Kind::Ints,
+            Values::Floats(..) => Kind::Floats,
+        };
+        let code_of = |view: &SegmentView, row: usize| match view.data.columns[key].get(row) {
+            tidepool_store::column::Raw::Code(code) => Some(code as usize),
+            _ => None,
+        };
+        // first the rows that went, then the ones that came: an upsert is
+        // both, for one key
+        for (segment, rows) in &changes.deleted {
+            let view = &now.segments[*segment];
+            for row in rows {
+                let code = code_of(view, *row as usize)?;
+                match &mut values {
+                    Values::Codes(v) => *v.get_mut(code)? = self.missing,
+                    Values::Ints(v, n) => {
+                        *v.get_mut(code)? = 0;
+                        *n.get_mut(code)? = true;
+                    }
+                    Values::Floats(v, n) => {
+                        *v.get_mut(code)? = 0.0;
+                        *n.get_mut(code)? = true;
+                    }
+                }
+            }
+        }
+        for (segment, from) in &changes.added {
+            let view = &now.segments[*segment];
+            let rows = *from..view.data.rows as usize;
+            let read = decode(&view.data.columns[column], kind, rows.clone());
+            for (i, row) in rows.enumerate() {
+                if view.deletes.contains(u32::try_from(row).ok()?) {
+                    continue;
+                }
+                let code = code_of(view, row)?;
+                match &mut values {
+                    Values::Codes(v) if v.len() <= code => v.resize(code + 1, self.missing),
+                    Values::Ints(v, n) if v.len() <= code => {
+                        v.resize(code + 1, 0);
+                        n.resize(code + 1, true);
+                    }
+                    Values::Floats(v, n) if v.len() <= code => {
+                        v.resize(code + 1, 0.0);
+                        n.resize(code + 1, true);
+                    }
+                    _ => {}
+                }
+                match (&mut values, &read) {
+                    (Values::Codes(v), Values::Codes(c)) => v[code] = to(c[i]),
+                    (values, read) => values.set(code, read, i),
+                }
+            }
+        }
+        Some(Self::narrow(values, self.missing))
     }
 
     /// `values` by key, `missing` for keys past the end.
@@ -750,6 +1139,14 @@ fn through_into(column: &ColumnData, map: &Values, rows: Range<usize>, out: &mut
     }
 }
 
+/// The primary-key column of `table`, by position.
+fn key_column(model: &Model, table: TableId) -> Option<usize> {
+    let spec = model.table(table)?;
+    spec.primary_key
+        .first()
+        .and_then(|id| spec.columns.iter().position(|c| c.id == *id))
+}
+
 /// `column` of `table`'s live rows (followed through `inner` when it is a
 /// foreign key), indexed by the row's primary-key code. Missing keys are
 /// NULL.
@@ -761,12 +1158,8 @@ fn scatter(
     kind: Kind,
     inner: Option<&Values>,
 ) -> Option<Values> {
-    let spec = model.table(table)?;
     let stored = snapshot.table(table)?;
-    let key = spec
-        .primary_key
-        .first()
-        .and_then(|id| spec.columns.iter().position(|c| c.id == *id))?;
+    let key = key_column(model, table)?;
     let keys = stored
         .layouts
         .get(key)?
@@ -980,12 +1373,11 @@ pub(crate) struct Incremental {
     /// Row ids below `high` not (or no longer) counted: deleted.
     deleted: RoaringTreemap,
     /// Each segment's delete bitmap as last seen, by (first row id, rows).
-    segments: Vec<(u64, u32, Arc<RoaringBitmap>)>,
+    segments: Vec<Was>,
     dense: Option<Vec<usize>>,
     partial: Partial,
     shared: Vec<Option<Bitset>>,
-    maps: Vec<Option<Arc<Map>>>,
-    derived: Vec<Option<Arc<DerivedDict>>>,
+    inputs: Inputs,
 }
 
 impl Incremental {
@@ -997,7 +1389,7 @@ impl Incremental {
     pub(crate) fn bytes(&self) -> usize {
         let bits: usize = self.shared.iter().flatten().map(Bitset::bytes).sum();
         let deletes = self.deleted.serialized_size();
-        let segments = self.segments.len() * size_of::<(u64, u32, Arc<RoaringBitmap>)>();
+        let segments = self.segments.len() * size_of::<Was>();
         let keys = self.partial.keys.len() * size_of::<Key>()
             + self.partial.lookup.capacity() * size_of::<(Key, u32)>();
         let states: usize = self.partial.states.iter().map(State::bytes).sum();
@@ -1006,7 +1398,7 @@ impl Incremental {
 
     /// The relationship maps it was built with.
     pub(crate) fn maps(&self) -> impl Iterator<Item = &Arc<Map>> {
-        self.maps.iter().flatten()
+        self.inputs.maps.iter().flatten()
     }
 }
 
@@ -1051,11 +1443,25 @@ enum State {
     Quantile(Vec<crate::stats::Counted>),
     /// Standard deviations and variances, of raw values.
     Moments(Vec<crate::stats::Moments>),
+    /// `ARG_MAX` (`true`) and `ARG_MIN`: the best row's (by, value).
+    Arg(bool, Vec<Option<(Cell, Cell)>>),
+}
+
+/// Value ranks by code, for one aggregate's dictionary-coded reads.
+#[derive(Default)]
+struct Ranks {
+    arg: Option<Vec<u32>>,
+    /// Those of what `ARG_MAX`/`ARG_MIN` choose by.
+    by: Option<Vec<u32>>,
 }
 
 impl State {
     fn new(agg: &Agg, reads: &[Read]) -> Self {
-        let kind = agg.arg.map(|a| reads[a].kind);
+        let kind = match &agg.computed {
+            Some(c) if c.ty == Type::Float => Some(Kind::Floats),
+            Some(_) => Some(Kind::Ints),
+            None => agg.arg.map(|a| reads[a].kind),
+        };
         match (agg.func, agg.distinct, kind) {
             (AggFunc::Count, true, Some(Kind::Codes)) => Self::DistinctCodes(Vec::new()),
             (AggFunc::Count, true, _) => Self::DistinctNumbers(Vec::new()),
@@ -1067,16 +1473,11 @@ impl State {
             (AggFunc::Min, ..) => Self::Min(Vec::new()),
             (AggFunc::Max, ..) => Self::Max(Vec::new()),
             (AggFunc::Median | AggFunc::Percentile, ..) => Self::Quantile(Vec::new()),
-            // ARG_MAX/ARG_MIN take the general path (`prepare` refuses them)
-            (
-                AggFunc::StddevSamp
-                | AggFunc::StddevPop
-                | AggFunc::VarSamp
-                | AggFunc::VarPop
-                | AggFunc::ArgMax
-                | AggFunc::ArgMin,
-                ..,
-            ) => Self::Moments(Vec::new()),
+            (AggFunc::ArgMax, ..) => Self::Arg(true, Vec::new()),
+            (AggFunc::ArgMin, ..) => Self::Arg(false, Vec::new()),
+            (AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop, ..) => {
+                Self::Moments(Vec::new())
+            }
         }
     }
 
@@ -1102,6 +1503,7 @@ impl State {
                 held + size_of_val(&v[..])
             }
             Self::Moments(v) => size_of_val(&v[..]),
+            Self::Arg(_, v) => size_of_val(&v[..]),
         }
     }
 
@@ -1129,10 +1531,10 @@ impl State {
             Self::DistinctNumbers(v) => v.resize_with(groups, HashSet::new),
             Self::Quantile(v) => v.resize_with(groups, crate::stats::Counted::default),
             Self::Moments(v) => v.resize_with(groups, crate::stats::Moments::default),
+            Self::Arg(_, v) => v.resize(groups, None),
         }
     }
 
-    /// Feed the rows `sel` (in groups `groups`) of `values`.
     /// Feed the rows `sel` (in groups `groups`) of `values`, counted
     /// `weight` times: 1 to add rows, -1 to take deleted ones back out (only
     /// for subtractable aggregates, see [`Agg::subtractable`]).
@@ -1142,7 +1544,8 @@ impl State {
         sel: &[u32],
         groups: &[u32],
         values: Option<&Values>,
-        ranks: Option<&[u32]>,
+        by: Option<&Values>,
+        ranks: &Ranks,
         weight: i64,
     ) {
         let rows = sel
@@ -1198,12 +1601,18 @@ impl State {
             }
             (Self::Min(current), Some(values)) => {
                 for (r, g) in rows {
-                    keep(&mut current[g], values.cell(r), ranks, true);
+                    keep(&mut current[g], values.cell(r), ranks.arg.as_deref(), true);
                 }
             }
             (Self::Max(current), Some(values)) => {
                 for (r, g) in rows {
-                    keep(&mut current[g], values.cell(r), ranks, false);
+                    keep(&mut current[g], values.cell(r), ranks.arg.as_deref(), false);
+                }
+            }
+            (Self::Arg(max, best), Some(values)) => {
+                let Some(by) = by else { return };
+                for (r, g) in rows {
+                    keep_by(&mut best[g], (by.cell(r), values.cell(r)), ranks, *max);
                 }
             }
             (Self::DistinctCodes(sets), Some(Values::Codes(c))) => {
@@ -1271,8 +1680,39 @@ impl State {
         }
     }
 
+    /// [`Self::update`] with computed values, one per row of `groups`.
+    fn update_computed(&mut self, groups: &[u32], values: &Column, weight: i64) {
+        let groups = groups.iter().map(|g| *g as usize);
+        match (self, values) {
+            (Self::Count(counts), Column::Exact(_, n) | Column::Floats(_, n)) => {
+                for (g, n) in groups.zip(n) {
+                    counts[g] += i64::from(!n) * weight;
+                }
+            }
+            (Self::SumInt(sums, any) | Self::AvgInt(sums, any), Column::Exact(v, n)) => {
+                for ((g, v), n) in groups.zip(v).zip(n) {
+                    if !n {
+                        sums[g] += v * i128::from(weight);
+                        any[g] += weight;
+                    }
+                }
+            }
+            (Self::SumFloat(sums, any) | Self::AvgFloat(sums, any), Column::Floats(v, n)) => {
+                #[allow(clippy::cast_precision_loss)]
+                let w = weight as f64;
+                for ((g, v), n) in groups.zip(v).zip(n) {
+                    if !n {
+                        sums[g] += v * w;
+                        any[g] += weight;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Fold group `from` of `other` into group `into`.
-    fn merge(&mut self, into: usize, other: &mut Self, from: usize, ranks: Option<&[u32]>) {
+    fn merge(&mut self, into: usize, other: &mut Self, from: usize, ranks: &Ranks) {
         match (self, other) {
             (Self::Count(a), Self::Count(b)) => a[into] += b[from],
             (Self::SumInt(s, a), Self::SumInt(t, b)) => {
@@ -1293,12 +1733,12 @@ impl State {
             }
             (Self::Min(a), Self::Min(b)) => {
                 if let Some(cell) = b[from] {
-                    keep(&mut a[into], cell, ranks, true);
+                    keep(&mut a[into], cell, ranks.arg.as_deref(), true);
                 }
             }
             (Self::Max(a), Self::Max(b)) => {
                 if let Some(cell) = b[from] {
-                    keep(&mut a[into], cell, ranks, false);
+                    keep(&mut a[into], cell, ranks.arg.as_deref(), false);
                 }
             }
             (Self::DistinctCodes(a), Self::DistinctCodes(b)) => {
@@ -1316,6 +1756,11 @@ impl State {
                 let taken = std::mem::take(&mut b[from]);
                 a[into].merge(taken);
             }
+            (Self::Arg(max, a), Self::Arg(_, b)) => {
+                if let Some(row) = b[from] {
+                    keep_by(&mut a[into], row, ranks, *max);
+                }
+            }
             _ => {}
         }
     }
@@ -1323,10 +1768,15 @@ impl State {
     #[allow(clippy::cast_precision_loss)]
     fn finish(&mut self, group: usize, agg: &Agg, reads: &[Read]) -> Scalar {
         let read = agg.arg.map(|a| &reads[a]);
-        let scale = read.map_or(0, |r| match r.layout.column_type {
-            ColumnType::Decimal { scale, .. } => scale,
+        let scale = match (
+            agg.computed.as_ref().map(|c| c.ty),
+            read.map(|r| r.layout.column_type),
+        ) {
+            (Some(Type::Decimal(scale)), _) | (None, Some(ColumnType::Decimal { scale, .. })) => {
+                scale
+            }
             _ => 0,
-        });
+        };
         match self {
             Self::Count(v) => Scalar::Int(v[group]),
             Self::SumInt(_, any) | Self::SumFloat(_, any) if any[group] == 0 => Scalar::Null,
@@ -1342,6 +1792,10 @@ impl State {
             Self::AvgFloat(s, c) => Scalar::Float(s[group] / c[group] as f64),
             Self::Min(v) | Self::Max(v) => match (v[group], read) {
                 (Some(cell), Some(read)) => cell_scalar(read, cell),
+                _ => Scalar::Null,
+            },
+            Self::Arg(_, v) => match (v[group], read) {
+                (Some((_, cell)), Some(read)) => cell_scalar(read, cell),
                 _ => Scalar::Null,
             },
             Self::DistinctCodes(v) => {
@@ -1385,6 +1839,34 @@ fn keep(current: &mut Option<Cell>, cell: Cell, ranks: Option<&[u32]>, min: bool
     };
     if replace {
         *current = Some(cell);
+    }
+}
+
+/// How two cells of one read compare, codes by their value's rank.
+fn order(a: Cell, b: Cell, ranks: Option<&[u32]>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Cell::Int(x), Cell::Int(y)) => x.cmp(&y),
+        (Cell::Float(x), Cell::Float(y)) => x.partial_cmp(&y).unwrap_or_else(|| x.total_cmp(&y)),
+        (Cell::Code(x), Cell::Code(y)) if x != y => ranks.map_or(std::cmp::Ordering::Equal, |r| {
+            r.get(x as usize).cmp(&r.get(y as usize))
+        }),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Keep the (by, value) that comes last (`max`) or first: by `by`, then by
+/// the value, so ties have one answer, as on the general path.
+fn keep_by(best: &mut Option<(Cell, Cell)>, row: (Cell, Cell), ranks: &Ranks, max: bool) {
+    if row.0 == Cell::Null || row.1 == Cell::Null {
+        return;
+    }
+    let better = best.is_none_or(|(by, value)| {
+        let order = order(row.0, by, ranks.by.as_deref())
+            .then_with(|| order(row.1, value, ranks.arg.as_deref()));
+        if max { order.is_gt() } else { order.is_lt() }
+    });
+    if better {
+        *best = Some(row);
     }
 }
 
@@ -1700,8 +2182,41 @@ fn bucket(part: Part, micros: i64, memo: &mut hashbrown::HashMap<(Part, i64), i6
     }
 }
 
+/// Combinations of group parts one morsel may span to be numbered through a
+/// table; past it, every row looks its key up by hash.
+const CELLS: usize = 1 << 14;
+/// A cell whose group isn't known yet.
+const UNKNOWN: u32 = u32::MAX;
+
+/// One morsel's rows, numbered by group without hashing each: every
+/// dimension's values, less the smallest, make a small *cell* number, and
+/// only the first row of a cell looks its group up. Cells are finer than
+/// groups (a day each, for months), which costs a lookup per day, not a
+/// truncation per row.
+#[derive(Default)]
+struct Cells {
+    /// Per selected row.
+    of: Vec<u32>,
+    /// Group id by cell, or [`UNKNOWN`].
+    ids: Vec<u32>,
+    /// Values in whole units, for the dimension being numbered.
+    units: Vec<i64>,
+}
+
+/// `values` at `sel` in whole units of `U` (rounded down).
+fn whole<const U: i64>(values: &[i64], sel: &[u32], out: &mut Vec<i64>) {
+    out.extend(sel.iter().map(|r| values[*r as usize].div_euclid(U)));
+}
+
 /// What a plan reads related and derived values through, per read.
-pub(crate) type Inputs = (Vec<Option<Arc<Map>>>, Vec<Option<Arc<DerivedDict>>>);
+#[derive(Clone, Default)]
+pub(crate) struct Inputs {
+    maps: Vec<Option<Arc<Map>>>,
+    derived: Vec<Option<Arc<DerivedDict>>>,
+    /// Codes the foreign key of each map had, NULL included: no row read
+    /// so far holds a later one.
+    keys: Vec<usize>,
+}
 
 /// Reusable buffers of one scanning task.
 #[derive(Default)]
@@ -1716,6 +2231,7 @@ pub(crate) struct Scratch {
     /// Per aggregate: distinct-count bits not set yet.
     pending: Vec<Pending>,
     memo: hashbrown::HashMap<(Part, i64), i64>,
+    cells: Cells,
     text: TextScratch,
 }
 
@@ -1935,6 +2451,31 @@ impl Prepared<'_> {
         }
     }
 
+    /// Whether some condition rules out every row of a morsel, going by the
+    /// min and max of its segment, or its own when a scan has noted them.
+    fn skips(&self, view: &SegmentView, segment: usize, start: usize) -> bool {
+        self.conditions.iter().any(|(read, test, bounds)| {
+            let column = &view.data.columns[self.reads[*read].column];
+            match bounds {
+                Bounds::None => false,
+                Bounds::Ints(zones) => {
+                    column.range().is_some_and(|range| outside(test, range))
+                        || zones
+                            .as_ref()
+                            .and_then(|z| z.get(segment)?.get(start))
+                            .is_some_and(|zone| match zone {
+                                Zone::Nulls => true,
+                                Zone::Between(min, max) => outside(test, (min, max)),
+                            })
+                }
+                Bounds::Codes(passing) => column.range().is_some_and(|(min, max)| {
+                    let at = passing.partition_point(|code| i64::from(*code) < min);
+                    passing.get(at).is_none_or(|code| i64::from(*code) > max)
+                }),
+            }
+        })
+    }
+
     /// The rows of a morsel `task` counts that pass every condition, as
     /// offsets from `rows.start`, into `scratch.sel`: live rows from the
     /// task's start (or its deleted ones). The reads the conditions needed
@@ -1964,6 +2505,9 @@ impl Prepared<'_> {
         loaded.clear();
         loaded.resize(self.reads.len(), false);
         sel.clear();
+        if self.skips(view, segment, rows.start) {
+            return;
+        }
         let len = u32::try_from(rows.len()).unwrap_or(u32::MAX);
         let start = u32::try_from(rows.start).unwrap_or(u32::MAX);
         if let Task::Remove(offsets) = task {
@@ -1997,7 +2541,7 @@ impl Prepared<'_> {
             let skip = u32::try_from(from - rows.start).unwrap_or(u32::MAX);
             sel.retain(|r| *r >= skip);
         }
-        for (read, test) in &self.conditions {
+        for (read, test, bounds) in &self.conditions {
             if let Test::Text { needle, hits } = test {
                 let hits = hits.as_ref().and_then(|h| h.get(segment)).map(|h| &**h);
                 let column = &view.data.columns[self.reads[*read].column];
@@ -2005,8 +2549,18 @@ impl Prepared<'_> {
                 continue;
             }
             if !loaded[*read] {
+                let whole = sel.len() * SPARSE >= rows.len();
                 self.load(view, segment, *read, rows.clone(), sel, &mut buffers[*read]);
                 loaded[*read] = true;
+                // every row was decoded: note the morsel's bounds for the
+                // next selection
+                if whole
+                    && let (Bounds::Ints(Some(zones)), Values::Ints(v, n)) =
+                        (bounds, &buffers[*read])
+                    && let Some(zones) = zones.get(segment)
+                {
+                    zones.note(rows.start, || bounds_of(v, n));
+                }
             }
             match (test, &buffers[*read]) {
                 (Test::Codes(pass), Values::Codes(c)) => {
@@ -2039,7 +2593,7 @@ impl Prepared<'_> {
         segment: usize,
         rows: Range<usize>,
         task: &Task,
-        ranks: &[Option<Vec<u32>>],
+        ranks: &[Ranks],
         shared: &[Option<Bitset>],
         scratch: &mut Scratch,
     ) {
@@ -2055,6 +2609,9 @@ impl Prepared<'_> {
             sel,
             ..
         } = scratch;
+        if sel.is_empty() {
+            return;
+        }
         for read in 0..self.reads.len() {
             if !loaded[read] && self.reads[read].kind != Kind::Text {
                 self.load(view, segment, read, rows.clone(), sel, &mut buffers[read]);
@@ -2065,35 +2622,30 @@ impl Prepared<'_> {
         // group ids
         let groups = &mut scratch.groups;
         groups.clear();
-        match &self.dense {
-            Some(spaces) => {
-                groups.resize(sel.len(), 0);
-                for ((read, _), space) in self.dims.iter().zip(spaces) {
-                    let Values::Codes(codes) = &values[*read] else {
-                        continue;
-                    };
-                    let space = u32::try_from(*space).unwrap_or(u32::MAX);
-                    for (g, r) in groups.iter_mut().zip(sel.iter()) {
-                        *g = *g * space + codes[*r as usize];
-                    }
+        if let Some(spaces) = &self.dense {
+            groups.resize(sel.len(), 0);
+            for ((read, _), space) in self.dims.iter().zip(spaces) {
+                let Values::Codes(codes) = &values[*read] else {
+                    continue;
+                };
+                let space = u32::try_from(*space).unwrap_or(u32::MAX);
+                for (g, r) in groups.iter_mut().zip(sel.iter()) {
+                    *g = *g * space + codes[*r as usize];
                 }
             }
-            None => {
+        } else {
+            let (cells, memo) = (&mut scratch.cells, &mut scratch.memo);
+            if self.cells(values, sel, cells) {
+                for (r, cell) in sel.iter().zip(&cells.of) {
+                    let id = &mut cells.ids[*cell as usize];
+                    if *id == UNKNOWN {
+                        *id = self.group(values, *r as usize, partial, memo);
+                    }
+                    groups.push(*id);
+                }
+            } else {
                 for r in sel.iter() {
-                    let key = self.key(values, *r as usize, &mut scratch.memo);
-                    let id = if let Some(id) = partial.lookup.get(&key) {
-                        *id
-                    } else {
-                        let id = u32::try_from(partial.keys.len()).unwrap_or(u32::MAX);
-                        partial.lookup.insert(key, id);
-                        partial.keys.push(key);
-                        partial.rows.push(0);
-                        for state in &mut partial.states {
-                            state.grow(partial.keys.len());
-                        }
-                        id
-                    };
-                    groups.push(id);
+                    groups.push(self.group(values, *r as usize, partial, memo));
                 }
             }
         }
@@ -2142,9 +2694,117 @@ impl Prepared<'_> {
                 (Some(bits), Some(Values::Codes(codes))) => {
                     bits.insert(rows, groups, codes, &mut scratch.pending[a]);
                 }
-                _ => state.update(rows, groups, arg, ranks.as_deref(), weight),
+                _ if agg.computed.is_some() => {
+                    if let Some(compute) = &agg.computed {
+                        state.update_computed(groups, &compute.eval(values, rows), weight);
+                    }
+                }
+                _ => {
+                    let by = agg.by.map(|b| &values[b]);
+                    state.update(rows, groups, arg, by, ranks, weight);
+                }
             }
         }
+    }
+
+    /// Number the rows of `sel` by cell (see [`Cells`]), or `false` when
+    /// they span too many.
+    fn cells(&self, values: &[Values], sel: &[u32], cells: &mut Cells) -> bool {
+        cells.of.clear();
+        cells.of.resize(sel.len(), 0);
+        let mut count = 1usize;
+        for (read, part) in &self.dims {
+            let span = match &values[*read] {
+                Values::Codes(codes) => {
+                    let (min, max) = sel.iter().fold((u32::MAX, 0), |(min, max), r| {
+                        let code = codes[*r as usize];
+                        (min.min(code), max.max(code))
+                    });
+                    let span = max.saturating_sub(min) as usize + 1;
+                    if count.saturating_mul(span) > CELLS {
+                        return false;
+                    }
+                    let wide = u32::try_from(span).unwrap_or(u32::MAX);
+                    for (cell, r) in cells.of.iter_mut().zip(sel) {
+                        *cell = *cell * wide + (codes[*r as usize] - min);
+                    }
+                    span
+                }
+                Values::Ints(v, nulls) => {
+                    let units = &mut cells.units;
+                    units.clear();
+                    // rows of one unit are always of one group
+                    let date = self.reads[*read].layout.column_type == ColumnType::Date;
+                    match part {
+                        None => whole::<1>(v, sel, units),
+                        Some(part) if part.is_calendar() && date => whole::<1>(v, sel, units),
+                        Some(part) if part.is_calendar() => whole::<DAY>(v, sel, units),
+                        Some(Part::Hour) => whole::<{ DAY / 24 }>(v, sel, units),
+                        Some(Part::Minute) => whole::<{ DAY / 1440 }>(v, sel, units),
+                        Some(_) => return false,
+                    }
+                    let (min, max) =
+                        units
+                            .iter()
+                            .zip(sel)
+                            .fold((i64::MAX, i64::MIN), |(min, max), (u, r)| {
+                                if nulls[*r as usize] {
+                                    (min, max)
+                                } else {
+                                    (min.min(*u), max.max(*u))
+                                }
+                            });
+                    // NULL is cell 0, the smallest value 1
+                    let span = if min > max {
+                        Some(1)
+                    } else {
+                        max.checked_sub(min)
+                            .and_then(|s| usize::try_from(s).ok())
+                            .and_then(|s| s.checked_add(2))
+                    };
+                    let Some(span) = span.filter(|s| count.saturating_mul(*s) <= CELLS) else {
+                        return false;
+                    };
+                    let wide = u32::try_from(span).unwrap_or(u32::MAX);
+                    for ((cell, u), r) in cells.of.iter_mut().zip(units.iter()).zip(sel) {
+                        let part = if nulls[*r as usize] {
+                            0
+                        } else {
+                            u32::try_from(u - min + 1).unwrap_or(0)
+                        };
+                        *cell = *cell * wide + part;
+                    }
+                    span
+                }
+                Values::Floats(..) => return false,
+            };
+            count *= span;
+        }
+        cells.ids.clear();
+        cells.ids.resize(count, UNKNOWN);
+        true
+    }
+
+    /// The group row `row` falls in (sparse groups), added when it's new.
+    fn group(
+        &self,
+        values: &[Values],
+        row: usize,
+        partial: &mut Partial,
+        memo: &mut hashbrown::HashMap<(Part, i64), i64>,
+    ) -> u32 {
+        let key = self.key(values, row, memo);
+        if let Some(id) = partial.lookup.get(&key) {
+            return *id;
+        }
+        let id = u32::try_from(partial.keys.len()).unwrap_or(u32::MAX);
+        partial.lookup.insert(key, id);
+        partial.keys.push(key);
+        partial.rows.push(0);
+        for state in &mut partial.states {
+            state.grow(partial.keys.len());
+        }
+        id
     }
 
     /// The group key of row `row` (sparse groups).
@@ -2182,7 +2842,7 @@ impl Prepared<'_> {
         key
     }
 
-    fn merge(&self, mut a: Partial, mut b: Partial, ranks: &[Option<Vec<u32>>]) -> Partial {
+    fn merge(&self, mut a: Partial, mut b: Partial, ranks: &[Ranks]) -> Partial {
         if self.dense.is_some() {
             // a group no row of `b` touched has nothing to merge (one pass
             // only adds rows or only removes them, so touched ⇔ rows ≠ 0)
@@ -2190,7 +2850,7 @@ impl Prepared<'_> {
                 if *rows != 0 {
                     a.rows[group] += rows;
                     for ((into, from), ranks) in a.states.iter_mut().zip(&mut b.states).zip(ranks) {
-                        into.merge(group, from, group, ranks.as_deref());
+                        into.merge(group, from, group, ranks);
                     }
                 }
             }
@@ -2211,7 +2871,7 @@ impl Prepared<'_> {
             };
             a.rows[target] += b.rows[group];
             for ((into, from), ranks) in a.states.iter_mut().zip(&mut b.states).zip(ranks) {
-                into.merge(target, from, group, ranks.as_deref());
+                into.merge(target, from, group, ranks);
             }
         }
         a
@@ -2265,28 +2925,33 @@ impl Prepared<'_> {
     /// What this plan reads related and derived values through: kept with
     /// an answer, to tell whether it still applies ([`Self::same_reads`]).
     pub(crate) fn inputs(&self) -> Inputs {
-        (
-            self.reads.iter().map(|r| r.gathered.clone()).collect(),
-            self.reads.iter().map(|r| r.derived.clone()).collect(),
-        )
+        Inputs {
+            maps: self.reads.iter().map(|r| r.gathered.clone()).collect(),
+            derived: self.reads.iter().map(|r| r.derived.clone()).collect(),
+            keys: self.reads.iter().map(|r| r.keys).collect(),
+        }
     }
 
-    /// Whether an answer built through `maps` and `derived` reads the same
-    /// values as this plan does: the same relationship maps, and derived
-    /// dictionaries that only grew.
-    pub(crate) fn same_reads(
-        &self,
-        maps: &[Option<Arc<Map>>],
-        derived: &[Option<Arc<DerivedDict>>],
-    ) -> bool {
+    /// Whether an answer built through `old` reads the same values as this
+    /// plan does for every row it counted: relationship maps that say the
+    /// same about every key there was then (a new customer has no orders
+    /// yet), and derived dictionaries that only grew.
+    pub(crate) fn same_reads(&self, old: &Inputs) -> bool {
+        let Inputs {
+            maps,
+            derived,
+            keys,
+        } = old;
         let same_maps = maps.len() == self.reads.len()
+            && keys.len() == self.reads.len()
             && self
                 .reads
                 .iter()
                 .zip(maps)
-                .all(|(read, old)| match (&read.gathered, old) {
+                .zip(keys)
+                .all(|((read, old), keys)| match (&read.gathered, old) {
                     (None, None) => true,
-                    (Some(map), Some(old)) => Arc::ptr_eq(map, old),
+                    (Some(map), Some(old)) => map.agrees(old, *keys),
                     _ => false,
                 });
         let same_derived = derived.len() == self.reads.len()
@@ -2297,7 +2962,10 @@ impl Prepared<'_> {
                 .all(|(read, old)| match (&read.derived, old) {
                     (None, None) => true,
                     (Some(now), Some(old)) => {
-                        now.map.len() >= old.map.len() && now.map[..old.map.len()] == old.map[..]
+                        Arc::ptr_eq(now, old)
+                            || now.map.len() >= old.map.len()
+                                && now.map[..old.map.len()] == old.map[..]
+                                && (!now.fixed || now.values.starts_with(&old.values))
                     }
                     _ => false,
                 });
@@ -2318,7 +2986,7 @@ impl Prepared<'_> {
     /// the same relationship maps, derived dictionaries that only grew, and
     /// group and bitset layouts that still have room for every code.
     fn compatible(&self, state: &Incremental, table: &TableSnapshot) -> bool {
-        let reads = self.same_reads(&state.maps, &state.derived);
+        let reads = self.same_reads(&state.inputs);
         let dense = match (&self.dense, &state.dense) {
             (None, None) => true,
             (Some(now), Some(old)) => {
@@ -2338,17 +3006,12 @@ impl Prepared<'_> {
                     .is_some_and(|a| old.space >= code_space(&self.reads[a])),
             }
         });
-        let rows: u64 = table
-            .segments
-            .iter()
-            .map(|s| s.data.start + u64::from(s.data.rows))
-            .max()
-            .unwrap_or(0);
+        let rows = end(table);
         reads
             && dense
             && bitsets
             && rows >= state.high
-            && state.maps.len() == self.reads.len()
+            && all_accounted(&state.segments, table)
             && state.shared.len() == self.aggs.len()
     }
 
@@ -2413,38 +3076,44 @@ impl Prepared<'_> {
         })
     }
 
-    /// Value ranks for MIN/MAX over dictionary codes, per aggregate.
-    fn ranks(&self) -> Vec<Option<Vec<u32>>> {
+    /// Value ranks, per aggregate, for those that compare dictionary codes.
+    fn ranks(&self) -> Vec<Ranks> {
         self.aggs
             .iter()
-            .map(|agg| {
-                if !matches!(agg.func, AggFunc::Min | AggFunc::Max) {
-                    return None;
-                }
-                let read = &self.reads[agg.arg?];
-                if read.kind != Kind::Codes {
-                    return None;
-                }
-                let sorted = match &read.derived {
-                    Some(derived) => {
-                        let mut codes: Vec<u32> =
-                            (1..u32::try_from(derived.values.len()).unwrap_or(u32::MAX)).collect();
-                        codes.sort_by(|a, b| {
-                            derived.values[*a as usize].sort_cmp(&derived.values[*b as usize])
-                        });
-                        codes
-                    }
-                    None => read
-                        .dict?
-                        .sorted_codes(read.layout.column_type == ColumnType::Float64),
-                };
-                let mut ranks = vec![0u32; sorted.iter().max().map_or(0, |m| *m as usize) + 1];
-                for (rank, code) in sorted.iter().enumerate() {
-                    ranks[*code as usize] = u32::try_from(rank + 1).unwrap_or(u32::MAX);
-                }
-                Some(ranks)
+            .map(|agg| match agg.func {
+                AggFunc::Min | AggFunc::Max | AggFunc::ArgMax | AggFunc::ArgMin => Ranks {
+                    arg: agg.arg.and_then(|read| self.ranks_of(read)),
+                    by: agg.by.and_then(|read| self.ranks_of(read)),
+                },
+                _ => Ranks::default(),
             })
             .collect()
+    }
+
+    /// The rank of every code of a dictionary-coded read, by value.
+    fn ranks_of(&self, read: usize) -> Option<Vec<u32>> {
+        let read = &self.reads[read];
+        if read.kind != Kind::Codes {
+            return None;
+        }
+        let sorted = match &read.derived {
+            Some(derived) => {
+                let mut codes: Vec<u32> =
+                    (1..u32::try_from(derived.values.len()).unwrap_or(u32::MAX)).collect();
+                codes.sort_by(|a, b| {
+                    derived.values[*a as usize].sort_cmp(&derived.values[*b as usize])
+                });
+                codes
+            }
+            None => read
+                .dict?
+                .sorted_codes(read.layout.column_type == ColumnType::Float64),
+        };
+        let mut ranks = vec![0u32; sorted.iter().max().map_or(0, |m| *m as usize) + 1];
+        for (rank, code) in sorted.iter().enumerate() {
+            ranks[*code as usize] = u32::try_from(rank + 1).unwrap_or(u32::MAX);
+        }
+        Some(ranks)
     }
 
     /// The answer: (dimension values, aggregate values) per group. With a
@@ -2471,10 +3140,7 @@ impl Prepared<'_> {
         if let Some(st) = &state {
             for (s, view) in table.segments.iter().enumerate() {
                 let start = view.data.start;
-                let same = st.segments.iter().any(|(at, rows, deletes)| {
-                    *at == start && *rows == view.data.rows && Arc::ptr_eq(deletes, &view.deletes)
-                });
-                if same {
+                if unchanged(&st.segments, view) {
                     continue;
                 }
                 let offsets: Vec<u32> = view
@@ -2497,6 +3163,23 @@ impl Prepared<'_> {
         }
         let mut state = if let Some(st) = state {
             self.dense.clone_from(&st.dense);
+            let mut st = st;
+            // rows from here on may hold keys only the newer maps know
+            let inputs = self.inputs();
+            let moved = inputs.maps.iter().zip(&st.inputs.maps).any(|(now, old)| {
+                !matches!((now, old), (Some(now), Some(old)) if Arc::ptr_eq(now, old))
+                    && now.is_some()
+            });
+            for (bits, agg) in st.shared.iter_mut().zip(&self.aggs) {
+                if moved
+                    && let (Some(bits), Some(arg)) = (bits, agg.arg)
+                    && let Some(folded) = &mut bits.folded
+                    && let Some(now) = self.folded(arg)
+                {
+                    folded.determined = now.determined;
+                }
+            }
+            st.inputs = inputs;
             st
         } else {
             {
@@ -2518,8 +3201,7 @@ impl Prepared<'_> {
                     dense: self.dense.clone(),
                     partial: self.empty(),
                     shared: self.bitsets(keeping),
-                    maps: self.reads.iter().map(|r| r.gathered.clone()).collect(),
-                    derived: self.reads.iter().map(|r| r.derived.clone()).collect(),
+                    inputs: self.inputs(),
                 }
             }
         };
@@ -2595,10 +3277,7 @@ impl Prepared<'_> {
         // what's counted now
         for view in table.segments.iter() {
             let start = view.data.start;
-            let same = state.segments.iter().any(|(at, rows, deletes)| {
-                *at == start && *rows == view.data.rows && Arc::ptr_eq(deletes, &view.deletes)
-            });
-            if !same {
+            if !unchanged(&state.segments, view) {
                 state
                     .deleted
                     .extend(view.deletes.iter().map(|d| start + u64::from(d)));
@@ -2689,5 +3368,464 @@ impl Prepared<'_> {
             out.push((Vec::new(), values));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidepool_config::ConfigSet;
+    use tidepool_config::ossie::TimeGrain;
+    use tidepool_model::{Catalog, compile};
+    use tidepool_store::batch::{Shape, json_array};
+    use tidepool_store::{Op, Store};
+
+    const EVENTS: &str = "name: events
+mode: append
+columns:
+  at: { type: timestamp, nullable: true }
+  day: { type: date }
+  n: { type: int64 }
+  price: { type: 'decimal(10,2)' }
+";
+    const MODEL: &str = r#"version: "0.2.0"
+name: events
+datasets:
+  - name: events
+    source: events
+metrics:
+  - name: total
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "$EXPRESSION" }] }
+"#;
+
+    /// Two sealed segments of three morsels, a row a day from 2026-01-01,
+    /// and a chunk not sealed yet.
+    fn snapshot() -> Snapshot {
+        snapshot_of("SUM(events.n)")
+    }
+
+    /// [`snapshot`] with this as its metric.
+    fn snapshot_of(expression: &str) -> Snapshot {
+        let (set, _) = ConfigSet::from_files(vec![
+            ("tables/events.yaml".to_string(), EVENTS.to_string()),
+            (
+                "model.ossie.yaml".to_string(),
+                MODEL.replace("$EXPRESSION", expression),
+            ),
+        ]);
+        let model = match compile(&set, &Catalog::default()) {
+            (Some(compiled), _) => Arc::new(compiled.model),
+            (None, d) => panic!("the model should compile: {d:?}"),
+        };
+        let Some(spec) = model.table_named("events") else {
+            panic!("no table events");
+        };
+        let rows = MORSEL * 3;
+        let mut store = Store::with_seal_rows(Arc::clone(&model), rows);
+        let mut last = None;
+        for range in [0..rows, rows..rows * 2, rows * 2..rows * 2 + 5] {
+            let json: Vec<String> = range
+                .map(|i| {
+                    let day = date_from_days(20454 + i32::try_from(i).unwrap_or(0));
+                    let day = day.map(|d| d.to_string()).unwrap_or_default();
+                    format!(
+                        r#"{{"at": "{day}T00:00:00", "day": "{day}", "n": 1, "price": "1.50"}}"#
+                    )
+                })
+                .collect();
+            let json = format!("[{}]", json.join(","));
+            match json_array(spec, Shape::Rows, json.as_bytes()) {
+                Ok(batch) => store.apply(spec.id, Op::Write, &batch),
+                Err(rejected) => panic!("{rejected:?}"),
+            };
+            last = store.publish();
+        }
+        last.unwrap_or_else(|| panic!("expected an epoch"))
+    }
+
+    /// The morsels a selection skips, by (segment, morsel), and its answer.
+    fn skipped(
+        snapshot: &Snapshot,
+        caches: Option<&Caches>,
+        field: &str,
+        condition: Condition,
+    ) -> (Vec<(usize, usize)>, Scalar) {
+        let model = &snapshot.model;
+        let Some(events) = model.table_named("events") else {
+            panic!("no table events");
+        };
+        let mut selection = crate::Selection::default();
+        selection.0.insert(
+            tidepool_model::ir::FieldRef {
+                table: events.id,
+                field: field.to_string(),
+            },
+            condition,
+        );
+        let query = crate::Query {
+            metrics: vec![model.metrics[0].id],
+            selection,
+            ..crate::Query::default()
+        };
+        let plan = match crate::plan::plan(model, &query, &|_, s| Ok(s.clone())) {
+            Ok(plan) => plan,
+            Err(e) => panic!("{e}"),
+        };
+        let table = snapshot
+            .table(events.id)
+            .unwrap_or_else(|| panic!("no rows"));
+        let mut prepared = prepare(model, snapshot, &plan.anchors[0], caches)
+            .unwrap_or_else(|| panic!("the fast path should take it"));
+        let answer = prepared.run(table, snapshot.epoch, None)[0].1[0].clone();
+        let mut out = Vec::new();
+        for (s, view) in table.segments.iter().enumerate() {
+            for m in 0..(view.data.rows as usize).div_ceil(MORSEL) {
+                if prepared.skips(view, s, m * MORSEL) {
+                    out.push((s, m));
+                }
+            }
+        }
+        (out, answer)
+    }
+
+    /// The days from `from` to before `to`, as `at` or `day` holds them.
+    fn days(field: &str, from: usize, to: usize) -> Condition {
+        let bound = |i: usize| {
+            let day = 20454 + i64::try_from(i).unwrap_or(0);
+            Some(if field == "day" {
+                Scalar::Date(i32::try_from(day).unwrap_or(0))
+            } else {
+                Scalar::Timestamp(day * DAY)
+            })
+        };
+        Condition::Range {
+            from: bound(from),
+            to: bound(to),
+        }
+    }
+
+    #[test]
+    fn a_range_skips_segments_it_cannot_match() {
+        let snapshot = snapshot();
+        let one = MORSEL * 3;
+        for field in ["at", "day"] {
+            // the last row of the first segment
+            let (skips, answer) = skipped(&snapshot, None, field, days(field, one - 1, one));
+            assert_eq!(skips, [(1, 0), (1, 1), (1, 2)], "{field}");
+            assert_eq!(answer, Scalar::Int(1));
+            // from there into the second: neither is skipped
+            let (skips, answer) = skipped(&snapshot, None, field, days(field, one - 1, one + 1));
+            assert_eq!((skips, answer), (vec![], Scalar::Int(2)), "{field}");
+        }
+        let one_day = Condition::In(vec![Scalar::Timestamp((20454 + 1) * DAY)]);
+        let (skips, answer) = skipped(&snapshot, None, "at", one_day);
+        assert_eq!(skips, [(1, 0), (1, 1), (1, 2)]);
+        assert_eq!(answer, Scalar::Int(1));
+    }
+
+    #[test]
+    fn a_scan_notes_morsel_bounds_the_next_selection_skips_by() {
+        let snapshot = snapshot();
+        let caches = Caches::new(1 << 20);
+        let everything = days("at", 0, MORSEL * 10);
+        assert_eq!(
+            skipped(&snapshot, Some(&caches), "at", everything).0,
+            Vec::new()
+        );
+        // the second morsel of the first segment only; the open chunk too
+        // is skipped by the bounds noted for it
+        let (skips, answer) = skipped(
+            &snapshot,
+            Some(&caches),
+            "at",
+            days("at", MORSEL, MORSEL * 2),
+        );
+        assert_eq!(skips, [(0, 0), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0)]);
+        assert_eq!(answer, Scalar::Int(i64::try_from(MORSEL).unwrap_or(0)));
+    }
+
+    /// Rows of one cell are of one group, whatever the dimensions, and a
+    /// morsel spanning too much isn't numbered.
+    #[test]
+    fn rows_of_a_cell_share_their_group() {
+        let snapshot = snapshot();
+        let Some(events) = snapshot.model.table_named("events") else {
+            panic!("no table events");
+        };
+        let dim = |field: &str, grain| crate::Dim {
+            field: tidepool_model::ir::FieldRef {
+                table: events.id,
+                field: field.to_string(),
+            },
+            grain,
+            level: None,
+        };
+        // `at` is -90 min, NULL, 0, 59 min, 60 min, 40 days on; `n` 7 or 9
+        let minute = DAY / 1440;
+        let at = Values::Ints(
+            vec![-90 * minute, 5, 0, 59 * minute, 60 * minute, 40 * DAY],
+            vec![false, true, false, false, false, false],
+        );
+        let n = Values::Ints(vec![7, 7, 9, 9, 9, 9], vec![false; 6]);
+        let far = Values::Ints(vec![i64::MIN, 0, 0, 0, 0, i64::MAX], vec![false; 6]);
+        let sel = [0, 1, 2, 3, 4, 5];
+        for (grain, distinct, expected) in [
+            (TimeGrain::Minute, 6, false),
+            (TimeGrain::Hour, 5, true),
+            (TimeGrain::Day, 4, true),
+            (TimeGrain::Month, 4, true),
+            (TimeGrain::Year, 3, true),
+        ] {
+            let query = crate::Query {
+                metrics: vec![snapshot.model.metrics[0].id],
+                dimensions: vec![dim("at", Some(grain)), dim("n", None)],
+                ..crate::Query::default()
+            };
+            let plan = match crate::plan::plan(&snapshot.model, &query, &|_, s| Ok(s.clone())) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{e}"),
+            };
+            let Some(prepared) = prepare(&snapshot.model, &snapshot, &plan.anchors[0], None) else {
+                panic!("the fast path should take {grain:?}");
+            };
+            // values by read, as a scan has them
+            let values = |second: &Values| -> Vec<Values> {
+                let mut out: Vec<Values> = prepared
+                    .reads
+                    .iter()
+                    .map(|r| Values::empty(r.kind))
+                    .collect();
+                for ((read, _), from) in prepared.dims.iter().zip([&at, second]) {
+                    if let Values::Ints(v, nulls) = from {
+                        out[*read] = Values::Ints(v.clone(), nulls.clone());
+                    }
+                }
+                out
+            };
+            let mut cells = Cells::default();
+            assert!(!prepared.cells(&values(&far), &sel, &mut cells));
+            let values = values(&n);
+            assert_eq!(
+                prepared.cells(&values, &sel, &mut cells),
+                expected,
+                "{grain:?}"
+            );
+            let mut memo = hashbrown::HashMap::new();
+            let keys: Vec<Key> = (0..6)
+                .map(|r| prepared.key(&values, r, &mut memo))
+                .collect();
+            let mut unique = keys.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), distinct, "{grain:?}");
+            if expected {
+                for a in 0..6 {
+                    for b in 0..6 {
+                        if cells.of[a] == cells.of[b] {
+                            assert_eq!(keys[a], keys[b], "{grain:?}: rows {a} and {b}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The metrics this path was taught are planned on it, not left to the
+    /// general one (which gives the same answers, slowly).
+    #[test]
+    fn computed_and_arg_metrics_are_fast() {
+        for (expression, expected) in [
+            ("SUM(events.n * 2 + 1)", Scalar::Int(3 * 83)),
+            ("SUM(events.n * events.price)", Scalar::Decimal(12450, 2)),
+            ("AVG(events.price - events.n)", Scalar::Float(0.5)),
+            ("COUNT(events.n / 0)", Scalar::Int(0)),
+            ("ARG_MAX(events.n, events.at)", Scalar::Int(1)),
+            ("ARG_MIN(events.day, events.day)", Scalar::Date(20454)),
+        ] {
+            let snapshot = snapshot_of(expression);
+            let query = crate::Query {
+                metrics: vec![snapshot.model.metrics[0].id],
+                ..crate::Query::default()
+            };
+            let plan = match crate::plan::plan(&snapshot.model, &query, &|_, s| Ok(s.clone())) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{expression}: {e}"),
+            };
+            let Some(mut prepared) = prepare(&snapshot.model, &snapshot, &plan.anchors[0], None)
+            else {
+                panic!("the fast path should take {expression}");
+            };
+            let Some(table) = snapshot.table(plan.anchors[0].table) else {
+                panic!("no rows");
+            };
+            let answer = prepared.run(table, snapshot.epoch, None);
+            assert_eq!(answer[0].1[0], expected, "{expression}");
+        }
+    }
+
+    const SHOP: [(&str, &str); 3] = [
+        (
+            "tables/orders.yaml",
+            "name: orders
+mode: append
+columns:
+  customer: { type: string }
+  amount: { type: int64 }
+",
+        ),
+        (
+            "tables/customers.yaml",
+            "name: customers
+mode: upsert
+primary_key: [id]
+columns:
+  id: { type: string }
+  region: { type: string, nullable: true }
+  age: { type: int64, nullable: true, encoding: plain }
+",
+        ),
+        (
+            "model.ossie.yaml",
+            r#"version: "0.2.0"
+name: shop
+datasets:
+  - name: orders
+    source: orders
+  - name: customers
+    source: customers
+    primary_key: [id]
+relationships:
+  - name: orders_customer
+    from: orders
+    to: customers
+    from_columns: [customer]
+    to_columns: [id]
+metrics:
+  - name: amount
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "SUM(orders.amount)" }] }
+  - name: buyers
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "COUNT(DISTINCT orders.customer)" }] }
+  - name: ages
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "SUM(customers.age * orders.amount)" }] }
+"#,
+        ),
+    ];
+
+    /// Write JSON rows and publish.
+    fn write(store: &mut Store, model: &Model, table: &str, rows: &str) -> Snapshot {
+        let Some(spec) = model.table_named(table) else {
+            panic!("no table {table}");
+        };
+        match json_array(spec, Shape::Rows, rows.as_bytes()) {
+            Ok(batch) => store.apply(spec.id, Op::Write, &batch),
+            Err(rejected) => panic!("{rejected:?}"),
+        };
+        store
+            .publish()
+            .unwrap_or_else(|| panic!("expected an epoch"))
+    }
+
+    /// A new customer has no orders yet, so answers over orders are kept;
+    /// one that moves, or shows up after its orders, changes them.
+    #[test]
+    fn a_new_customer_keeps_the_answer() {
+        let files = SHOP.map(|(p, t)| (p.to_string(), t.to_string())).to_vec();
+        let (set, problems) = ConfigSet::from_files(files);
+        assert!(problems.is_empty(), "{problems:?}");
+        let model = match compile(&set, &Catalog::default()) {
+            (Some(compiled), _) => Arc::new(compiled.model),
+            (None, d) => panic!("the shop should compile: {d:?}"),
+        };
+        let Some(customers) = model.table_named("customers") else {
+            panic!("no customers");
+        };
+        let query = crate::Query {
+            metrics: model.metrics.iter().map(|m| m.id).collect(),
+            dimensions: vec![crate::Dim {
+                field: tidepool_model::ir::FieldRef {
+                    table: customers.id,
+                    field: "region".to_string(),
+                },
+                grain: None,
+                level: None,
+            }],
+            ..crate::Query::default()
+        };
+        let mut store = Store::with_seal_rows(Arc::clone(&model), 4);
+        let caches = Caches::new(1 << 20);
+        // whether the answer kept (as an engine keeps it) from the last step could be brought up to
+        // date, having checked it against one made from nothing
+        let mut step = |table: &str, rows: &str| {
+            let snapshot = write(&mut store, &model, table, rows);
+            let plan = match crate::plan::plan(&model, &query, &|_, s| Ok(s.clone())) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{e}"),
+            };
+            let run = |caches: Option<&Caches>, kept: Option<&mut Option<Incremental>>| {
+                let Some(mut prepared) = prepare(&model, &snapshot, &plan.anchors[0], caches)
+                else {
+                    panic!("the fast path should take it");
+                };
+                let Some(orders) = snapshot.table(plan.anchors[0].table) else {
+                    panic!("no orders");
+                };
+                let fits = kept
+                    .as_ref()
+                    .and_then(|k| k.as_ref())
+                    .is_some_and(|k| prepared.compatible(k, orders));
+                let mut answer = prepared.run(orders, snapshot.epoch, kept);
+                answer.sort_by(|a, b| a.0[0].sort_cmp(&b.0[0]));
+                (fits, answer)
+            };
+            caches.sweep(snapshot.epoch);
+            let mut turn = caches.anchor("orders".into());
+            let (fits, answer) = run(Some(&caches), Some(&mut turn.kept));
+            drop(turn);
+            assert_eq!(answer, run(None, None).1, "after {rows}");
+            fits
+        };
+        step(
+            "customers",
+            r#"[{"id": "a", "region": "north", "age": 30}, {"id": "b", "region": "south", "age": 40},
+                {"id": "c", "region": "north", "age": null}, {"id": "d", "region": null, "age": 50},
+                {"id": "e", "region": "east", "age": 60}]"#,
+        );
+        step(
+            "orders",
+            r#"[{"customer": "a", "amount": 1}, {"customer": "b", "amount": 2}, {"customer": "z", "amount": 4}]"#,
+        );
+        assert!(step(
+            "customers",
+            r#"[{"id": "f", "region": "south", "age": 5}]"#
+        ));
+        assert!(step(
+            "orders",
+            r#"[{"customer": "f", "amount": 8}, {"customer": "a", "amount": 16}]"#
+        ));
+        // `a` moves: its orders do too
+        assert!(!step(
+            "customers",
+            r#"[{"id": "a", "region": "south", "age": 30}]"#
+        ));
+        // `z` had an order before it was there
+        assert!(!step(
+            "customers",
+            r#"[{"id": "z", "region": "west", "age": 1}]"#
+        ));
+        // the same row again, and a customer no order has, in a new region
+        assert!(step(
+            "customers",
+            r#"[{"id": "g", "region": "far north", "age": 2}]"#
+        ));
+        assert!(step("orders", r#"[{"customer": "g", "amount": 32}]"#));
+    }
+
+    #[test]
+    fn a_morsel_of_nulls_has_no_bounds() {
+        assert_eq!(bounds_of(&[0, 0], &[true, true]), Zone::Nulls);
+        assert_eq!(
+            bounds_of(&[0, 7, -3], &[true, false, false]),
+            Zone::Between(-3, 7)
+        );
     }
 }
