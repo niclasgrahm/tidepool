@@ -290,3 +290,48 @@ fn a_search_is_a_selection_for_every_metric() {
         }
     }
 }
+
+#[test]
+fn rows_that_went_with_their_segment_leave_a_kept_answer() {
+    let model = model();
+    let mut store = Store::with_seal_rows(Arc::clone(&model), 20);
+    for from in [0, 20, 40] {
+        write(&mut store, "logs", Op::Write, &lines(from, from + 20));
+        let _ = publish(&mut store);
+    }
+    let Some(metric) = model.metrics.iter().find(|m| m.name == "lines") else {
+        panic!("the model has `lines`");
+    };
+    let query = Query {
+        metrics: vec![metric.id],
+        ..Query::default()
+    };
+    let keys = |from: i64, to: i64| {
+        let keys: Vec<String> = (from..to).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+        format!("[{}]", keys.join(","))
+    };
+    write(&mut store, "logs", Op::Delete, &keys(0, 5));
+    let before = publish(&mut store);
+    // one engine sees every epoch, the other none of those in between
+    let (every, some) = (Engine::default(), Engine::default());
+    let count = |engine: &Engine, snapshot: &Snapshot| match engine.run(snapshot, &query) {
+        Ok(answer) => answer.rows,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(count(&every, &before), vec![vec![Scalar::Int(55)]]);
+    assert_eq!(count(&some, &before), vec![vec![Scalar::Int(55)]]);
+    write(&mut store, "logs", Op::Delete, &keys(5, 20));
+    let emptied = publish(&mut store);
+    assert_eq!(count(&every, &emptied), vec![vec![Scalar::Int(40)]]);
+    write(&mut store, "logs", Op::Write, &lines(60, 61));
+    let dropped = publish(&mut store);
+    let first = dropped
+        .tables
+        .values()
+        .filter_map(|t| t.segments.first())
+        .map(|s| s.data.start)
+        .max();
+    assert_eq!(first, Some(20), "the empty segment is gone");
+    assert_eq!(count(&every, &dropped), vec![vec![Scalar::Int(41)]]);
+    assert_eq!(count(&some, &dropped), vec![vec![Scalar::Int(41)]]);
+}

@@ -789,7 +789,7 @@ pub(crate) struct Map {
 pub(crate) struct Seen {
     high: u64,
     /// Each segment's delete bitmap, by its first row id.
-    deletes: Vec<(u64, u32, Arc<RoaringBitmap>)>,
+    deletes: Vec<Was>,
 }
 
 /// What changed in a table since it was [`Seen`]: by segment, the rows
@@ -811,20 +811,17 @@ impl Seen {
         }
     }
 
-    /// `None` when rows that were there are gone without a trace (a segment
-    /// dropped), or more than a quarter of the table changed.
+    /// `None` when rows that were there are gone without a trace, or more
+    /// than a quarter of the table changed.
     fn changes(&self, now: &TableSnapshot) -> Option<Changes> {
         let mut changes = Changes {
             deleted: Vec::new(),
             added: Vec::new(),
         };
         let mut work = 0u64;
-        // rows of `now` that were seen: all of them must still be there
-        let mut covered = 0u64;
         for (s, view) in now.segments.iter().enumerate() {
             let (start, rows) = (view.data.start, u64::from(view.data.rows));
             let from = self.high.saturating_sub(start).min(rows);
-            covered += from;
             if from < rows {
                 work += rows - from;
                 changes.added.push((s, usize::try_from(from).ok()?));
@@ -859,8 +856,33 @@ impl Seen {
             }
         }
         let was: u64 = self.deletes.iter().map(|(_, n, _)| u64::from(*n)).sum();
-        (covered == was && work <= was / 4 + 16).then_some(changes)
+        (self.high <= end(now) && all_accounted(&self.deletes, now) && work <= was / 4 + 16)
+            .then_some(changes)
     }
+}
+
+/// A segment as it was: its first row id, its rows, and its deletes.
+type Was = (u64, u32, Arc<RoaringBitmap>);
+
+/// Whether every one of `was` is still in `now`, perhaps within a larger
+/// segment, or held only rows already known to be deleted: the store lets
+/// go of segments with no rows left.
+fn all_accounted(was: &[Was], now: &TableSnapshot) -> bool {
+    was.iter().all(|(start, rows, deletes)| {
+        let at = now
+            .segments
+            .partition_point(|s| s.data.start + u64::from(s.data.rows) <= *start);
+        now.segments.get(at).is_some_and(|s| s.data.start <= *start)
+            || deletes.len() == u64::from(*rows)
+    })
+}
+
+/// Whether `view` is just as it was in `was` (in row id order).
+fn unchanged(was: &[Was], view: &SegmentView) -> bool {
+    let at = was.partition_point(|(start, ..)| *start < view.data.start);
+    was.get(at).is_some_and(|(start, rows, deletes)| {
+        *start == view.data.start && *rows == view.data.rows && Arc::ptr_eq(deletes, &view.deletes)
+    })
 }
 
 /// The row id after a table's last.
@@ -1351,7 +1373,7 @@ pub(crate) struct Incremental {
     /// Row ids below `high` not (or no longer) counted: deleted.
     deleted: RoaringTreemap,
     /// Each segment's delete bitmap as last seen, by (first row id, rows).
-    segments: Vec<(u64, u32, Arc<RoaringBitmap>)>,
+    segments: Vec<Was>,
     dense: Option<Vec<usize>>,
     partial: Partial,
     shared: Vec<Option<Bitset>>,
@@ -2949,7 +2971,12 @@ impl Prepared<'_> {
             }
         });
         let rows = end(table);
-        reads && dense && bitsets && rows >= state.high && state.shared.len() == self.aggs.len()
+        reads
+            && dense
+            && bitsets
+            && rows >= state.high
+            && all_accounted(&state.segments, table)
+            && state.shared.len() == self.aggs.len()
     }
 
     /// The dimensions a distinct count over read `arg` determines (see
@@ -3077,10 +3104,7 @@ impl Prepared<'_> {
         if let Some(st) = &state {
             for (s, view) in table.segments.iter().enumerate() {
                 let start = view.data.start;
-                let same = st.segments.iter().any(|(at, rows, deletes)| {
-                    *at == start && *rows == view.data.rows && Arc::ptr_eq(deletes, &view.deletes)
-                });
-                if same {
+                if unchanged(&st.segments, view) {
                     continue;
                 }
                 let offsets: Vec<u32> = view
@@ -3217,10 +3241,7 @@ impl Prepared<'_> {
         // what's counted now
         for view in table.segments.iter() {
             let start = view.data.start;
-            let same = state.segments.iter().any(|(at, rows, deletes)| {
-                *at == start && *rows == view.data.rows && Arc::ptr_eq(deletes, &view.deletes)
-            });
-            if !same {
+            if !unchanged(&state.segments, view) {
                 state
                     .deleted
                     .extend(view.deletes.iter().map(|d| start + u64::from(d)));

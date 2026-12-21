@@ -183,7 +183,8 @@ One writer thread owns the `Store`; everything else reads immutable
 - **Segments** are immutable once published; deletes are a copy-on-write
   `RoaringBitmap` beside each one, and `version` changes whenever it does.
   Anything cached about a segment (M4) is keyed by its version.
-- **Row ids never change** (sealing keeps them), so the primary-key index
+- **Row ids never change** (sealing keeps them, merging small segments
+  too, and a segment dropped because every row was deleted leaves a gap), so the primary-key index
   points at rows forever. Primary-key columns are dictionary-encoded, which
   the model enforces, so a single-column key is a dense array by code.
 - **An upsert equal to the stored row is skipped**: not written, not
