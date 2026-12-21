@@ -638,14 +638,31 @@ pub fn schema(rng: &mut Rng) -> Schema {
             None,
             Ignore::None,
         ),
-        base(
-            "f0_tiered",
-            "SUM(f0.qty * d0.tier)",
-            "SUM(f0.qty * d0.tier)",
-            "f0",
-            None,
-            Ignore::None,
-        ),
+        {
+            // arithmetic over exact and approximate numbers, own and related
+            let (model, sql) = *rng.pick(&[
+                ("SUM(f0.qty * d0.tier)", "SUM(f0.qty * d0.tier)"),
+                ("SUM(f0.qty * f0.amount)", "SUM(f0.qty * f0.amount)"),
+                (
+                    "SUM(f0.amount * (1 - f0.score / 100))",
+                    "SUM(CAST(f0.amount AS DOUBLE) * (1 - f0.score / 100))",
+                ),
+                (
+                    "AVG(f0.amount - f0.qty * 0.5)",
+                    "AVG(CAST(f0.amount - f0.qty * 0.5 AS DOUBLE))",
+                ),
+                (
+                    "SUM(f0.amount / d0.tier)",
+                    "SUM(CAST(f0.amount AS DOUBLE) / NULLIF(d0.tier, 0))",
+                ),
+                ("COUNT(-f0.qty + d0.tier)", "COUNT(-f0.qty + d0.tier)"),
+                (
+                    "SUM(f0.qty % 3 + 1) FILTER (WHERE f0.status = 'a')",
+                    "SUM(f0.qty % 3 + 1) FILTER (WHERE f0.status = 'a')",
+                ),
+            ]);
+            base("f0_tiered", model, sql, "f0", None, Ignore::None)
+        },
         base(
             "f0_all",
             "SUM(f0.amount)",
