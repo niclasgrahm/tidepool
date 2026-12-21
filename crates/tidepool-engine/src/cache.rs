@@ -9,7 +9,9 @@
 //! entry whose source is gone is dead, and dead entries are swept.
 //!
 //! - **Relationship maps**: a related table's values by its key (`Map`),
-//!   per path and column. Rebuilt only when a table on the path changes.
+//!   per path and column. Rebuilt only when a table on the path changes,
+//!   or, over a single relationship, brought up to date with the rows that
+//!   came and went.
 //! - **Join columns**: those values materialized per anchor row, in
 //!   morsel-sized chunks filled the first time a scan reads them. Reading a
 //!   related field then costs one sequential byte (or two) per row, instead
@@ -27,13 +29,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use tidepool_expr::Expr;
+use tidepool_model::ir::Model;
 use tidepool_store::dict::DictSnapshot;
 use tidepool_store::store::{ColumnLayout, DictId, SegmentData, SegmentView, TableSnapshot};
 
 use crate::derived::DerivedDict;
 use crate::text::Needle;
 
-use crate::fast::{Incremental, MORSEL, Map};
+use crate::fast::{Incremental, MORSEL, Map, Seen};
 use crate::query::ResultSet;
 
 /// Codes of one morsel of a join column, as narrow as the map's.
@@ -180,6 +183,18 @@ pub(crate) struct MapKey {
     pub variant: String,
 }
 
+/// The newest map of a one-hop path, whatever its table was then.
+struct Latest {
+    /// A model change can rebuild dictionaries, and so change codes.
+    model: Weak<Model>,
+    map: Arc<Map>,
+    seen: Arc<Seen>,
+}
+
+/// What stays the same when a related table changes: the table, the
+/// foreign-key column, the target column and the derived field.
+type LatestKey = (tidepool_model::ir::TableId, Vec<usize>, usize, String);
+
 struct MapEntry {
     tables: Vec<Weak<TableSnapshot>>,
     map: Arc<Map>,
@@ -211,6 +226,8 @@ struct Inner {
     /// Text hits by (segment, column, folded needle).
     texts: HashMap<TextKey, TextEntry>,
     maps: HashMap<MapKey, MapEntry>,
+    /// Maps to bring up to date when their table has changed.
+    latest: HashMap<LatestKey, Latest>,
     joins: HashMap<(usize, usize), JoinEntry>,
     /// Morsel bounds by (segment, column).
     zones: ZoneEntries,
@@ -273,12 +290,17 @@ impl Caches {
 
     /// The map for `tables` (every table on the path, anchor excluded),
     /// built by `build` unless a live one is cached.
+    /// When only the table's rows changed since the last one was, `grow` is
+    /// asked to bring that one up to date first.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn map(
         &self,
+        model: &Arc<Model>,
         tables: &[&Arc<TableSnapshot>],
         hops: Vec<usize>,
         column: usize,
         variant: &str,
+        grow: impl FnOnce(&Map, &Seen) -> Option<Map>,
         build: impl FnOnce() -> Option<Map>,
     ) -> Option<Arc<Map>> {
         let key = MapKey {
@@ -297,8 +319,31 @@ impl Caches {
             return Some(Arc::clone(&entry.map));
         }
         // built outside the lock: other queries go on meanwhile
-        let map = Arc::new(build()?);
-        self.lock().maps.insert(
+        let [table, ..] = tables else { return None };
+        let latest = (table.id, key.hops.clone(), column, key.variant.clone());
+        let known = self
+            .lock()
+            .latest
+            .get(&latest)
+            .filter(|l| l.model.upgrade().is_some_and(|m| Arc::ptr_eq(&m, model)))
+            .map(|l| (Arc::clone(&l.map), Arc::clone(&l.seen)));
+        let grown = known.and_then(|(map, seen)| grow(&map, &seen));
+        let map = Arc::new(match grown {
+            Some(map) => map,
+            None => build()?,
+        });
+        let mut inner = self.lock();
+        if tables.len() == 1 {
+            inner.latest.insert(
+                latest,
+                Latest {
+                    model: Arc::downgrade(model),
+                    map: Arc::clone(&map),
+                    seen: Arc::new(Seen::new(table)),
+                },
+            );
+        }
+        inner.maps.insert(
             key,
             MapEntry {
                 tables: tables.iter().map(|t| Arc::downgrade(t)).collect(),
@@ -498,6 +543,7 @@ impl Caches {
             .joins
             .retain(|_, e| e.segment.strong_count() > 0 && e.map.strong_count() > 0);
         inner.zones.retain(|_, (s, _)| s.strong_count() > 0);
+        inner.latest.retain(|_, l| l.model.strong_count() > 0);
         inner.hierarchies.retain(|_, e| e.table.strong_count() > 0);
         inner.key_indexes.retain(|_, (t, _)| t.strong_count() > 0);
         inner.texts.retain(|_, e| e.segment.strong_count() > 0);

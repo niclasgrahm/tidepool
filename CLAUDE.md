@@ -376,7 +376,11 @@ change to `auth`, `listen` or `agents` is class `security`
   the deleted rows it accounted for. The next epoch scans only appended
   rows, and takes deleted ones back out when every aggregate can
   (count/sum/avg); otherwise, or when a related table changed, it
-  recomputes. Row ids never change, so sealing costs nothing here.
+  recomputes. "Changed" is what a counted row could see: a
+  relationship map that only says something new about keys the anchor's
+  dictionary didn't have yet (a new customer) keeps the answer
+  (`Map::agrees`), and the map itself is grown from the last one
+  (`Map::grown`). Row ids never change, so sealing costs nothing here.
 
 Over HTTP, `POST /v1/query` (`tidepool-server::query`) resolves the semantic
 layer's names (`dataset.field`, metric names, with did-you-mean errors),
