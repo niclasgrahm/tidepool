@@ -447,6 +447,8 @@ fn run(
         }
         Ok(backend.store().epoch())
     };
+    // whether the last turn of the loop was a tick
+    let mut ticked = false;
     loop {
         // a finished build: catch up and swap
         if let Some(job) = &building
@@ -477,8 +479,18 @@ fn run(
                 }
             }
         }
+        // An overdue tick goes before the next burst: `recv_timeout` prefers a
+        // waiting command to an expired deadline, so writers that keep the
+        // queue full would otherwise hold off every epoch. Never two ticks in
+        // a row without looking at the queue, whatever the interval.
         let wait = next_tick.saturating_duration_since(Instant::now());
-        match commands.recv_timeout(wait) {
+        let next = if wait.is_zero() && !ticked {
+            Err(RecvTimeoutError::Timeout)
+        } else {
+            commands.recv_timeout(wait)
+        };
+        ticked = matches!(next, Err(RecvTimeoutError::Timeout));
+        match next {
             Ok(first) => {
                 // group commit: a burst of batches, one sync, then the acks
                 let mut burst = vec![first];

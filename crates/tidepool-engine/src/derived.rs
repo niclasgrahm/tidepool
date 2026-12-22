@@ -29,6 +29,9 @@ pub(crate) struct DerivedDict {
     /// Derived code → value; entry 0 is NULL.
     pub values: Vec<Scalar>,
     index: HashMap<Key, u32>,
+    /// Built whole from a hierarchy, whose next one may number its values
+    /// otherwise: not one that only grows.
+    pub fixed: bool,
 }
 
 /// A row with one slot set: the base column's value.
@@ -53,6 +56,7 @@ impl DerivedDict {
             map: Vec::new(),
             values: vec![Scalar::Null],
             index: HashMap::new(),
+            fixed: false,
         }
     }
 
@@ -63,6 +67,7 @@ impl DerivedDict {
             map,
             values,
             index: HashMap::new(),
+            fixed: true,
         }
     }
 

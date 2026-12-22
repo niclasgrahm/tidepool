@@ -31,7 +31,7 @@ use crate::batch::Batch;
 use crate::column::{ColumnBuilder, ColumnData, Raw, seal};
 use crate::dict::{DictSnapshot, DictValue, Dictionary, Key, NULL};
 use crate::migrate::{
-    DictPlan, Migration, ModelVersion, Old, Rebuilt, TablePlan, address, cast, convert_segment,
+    DictPlan, Migration, ModelVersion, Old, Rebuilt, TablePlan, cast, convert_segment,
     dict_storage, extend_dicts, keyed,
 };
 use crate::value::{Parsed, Storage, Value};
@@ -40,7 +40,13 @@ use crate::value::{Parsed, Storage, Value};
 pub const DEFAULT_SEAL_ROWS: usize = 1 << 20;
 /// Seal chunks however few rows they hold once there are this many: many
 /// tiny chunks (a slow trickle of rows) would make every scan slow.
-pub const MAX_CHUNKS: usize = 64;
+///
+/// Few in debug builds, so tests over small data seal and merge.
+pub const MAX_CHUNKS: usize = if cfg!(debug_assertions) { 6 } else { 64 };
+
+/// The share of a table's retention one merged segment may span: retention
+/// drops whole segments, so a long one keeps rows past their time.
+const RETENTION_SHARE: i64 = 16;
 
 /// Which dictionary a column's codes refer to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -483,6 +489,7 @@ impl TableStore {
             self.builder_start = self.next_row;
         }
 
+        self.drop_dead();
         let chunks = self
             .segments
             .iter()
@@ -497,11 +504,110 @@ impl TableStore {
             .map(|s| u64::from(s.data.rows))
             .sum();
         if chunks > 0 && (chunk_rows >= self.seal_rows as u64 || chunks > MAX_CHUNKS) {
-            self.seal_chunks(chunks, versions);
+            self.seal_chunks(chunks + self.smaller(chunks, chunk_rows), versions);
         }
     }
 
-    /// Replace the last `chunks` segments by one sealed segment.
+    /// Let go of sealed segments whose every row is deleted: replaced,
+    /// deleted or expired. Only once a published snapshot has shown them so:
+    /// readers that keep answers up to date take the rows out by reading
+    /// them. The last segment stays, as row ids go on from its end (after a
+    /// restart, too).
+    fn drop_dead(&mut self) {
+        let Some(published) = self.published.as_ref().filter(|_| self.dirty) else {
+            return;
+        };
+        let dead = |s: &SegmentView| s.data.sealed && s.deletes.len() == u64::from(s.data.rows);
+        let shown: HashSet<u64> = published
+            .segments
+            .iter()
+            .filter(|s| dead(s))
+            .map(|s| s.data.start)
+            .collect();
+        if shown.is_empty() {
+            return;
+        }
+        let last = self.segments.last().map(|s| s.data.start);
+        self.segments
+            .retain(|s| !(dead(s) && shown.contains(&s.data.start)) || Some(s.data.start) == last);
+    }
+
+    /// How many sealed segments before the last `chunks` (`rows` rows) are
+    /// worth sealing together with them: each less than twice what comes
+    /// after it, so a row is rewritten once per doubling, and a table
+    /// written a little at a time ends up in a few segments, not one per
+    /// [`MAX_CHUNKS`] epochs.
+    fn smaller(&self, chunks: usize, rows: u64) -> usize {
+        let split = self.segments.len() - chunks;
+        let (mut taken, mut rows) = (0, rows);
+        let mut start = self.segments[split].data.start;
+        let mut span = self.time_span(&self.segments[split..]);
+        for segment in self.segments[..split].iter().rev() {
+            let own = u64::from(segment.data.rows);
+            // rows between them that are gone: a segment has none missing
+            if segment.data.end() != start || own >= 2 * rows || own + rows > self.seal_rows as u64
+            {
+                break;
+            }
+            if let Some(limit) = self.span_limit() {
+                let both = span
+                    .zip(self.time_span(std::slice::from_ref(segment)))
+                    .map(|(a, b)| (a.0.min(b.0), a.1.max(b.1)));
+                if both.is_none_or(|(min, max)| max.saturating_sub(min) > limit) {
+                    break;
+                }
+                span = both;
+            }
+            taken += 1;
+            rows += own;
+            start = segment.data.start;
+        }
+        taken
+    }
+
+    /// The time one segment may span when merged, if the table has a
+    /// retention: in the event time's own unit.
+    fn span_limit(&self) -> Option<i64> {
+        let retention = self.table.retention?;
+        let event = self.table.event_time?;
+        let layout = self.layouts.iter().find(|l| l.id == event)?;
+        let limit = i64::try_from(retention.0.as_micros()).unwrap_or(i64::MAX) / RETENTION_SHARE;
+        Some(match layout.column_type {
+            ColumnType::Date => limit / 86_400_000_000,
+            _ => limit,
+        })
+    }
+
+    /// The first and last event time in `segments`; `None` when that isn't
+    /// known without a dictionary.
+    fn time_span(&self, segments: &[SegmentView]) -> Option<(i64, i64)> {
+        let event = self.table.event_time?;
+        let column = self.layouts.iter().position(|l| l.id == event)?;
+        if self.layouts[column].dict.is_some() {
+            return None;
+        }
+        segments
+            .iter()
+            .map(|s| {
+                let data = &s.data.columns[column];
+                data.range().or_else(|| {
+                    (0..data.len())
+                        .filter_map(|row| match data.get(row) {
+                            Raw::I64(v) => Some((v, v)),
+                            _ => None,
+                        })
+                        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                })
+            })
+            .reduce(|a, b| {
+                let (a, b) = (a?, b?);
+                Some((a.0.min(b.0), a.1.max(b.1)))
+            })
+            .flatten()
+    }
+
+    /// Replace the last `chunks` segments (with no gaps between them) by one
+    /// sealed segment.
     fn seal_chunks(&mut self, chunks: usize, versions: &mut u64) {
         let parts = self.segments.split_off(self.segments.len() - chunks);
         let start = parts[0].data.start;
@@ -798,20 +904,17 @@ impl Store {
             if reshaped {
                 for i in 0..table.segments.len() {
                     let old = Arc::clone(&table.segments[i].data);
-                    let data = rebuilt
-                        .segments
-                        .remove(&(plan.id, address(&old)))
-                        .unwrap_or_else(|| {
-                            Arc::new(convert_segment(
-                                &old,
-                                plans,
-                                &table.layouts,
-                                &plan.layouts,
-                                &self.dicts,
-                                &mut rebuilt.dicts,
-                                generation,
-                            ))
-                        });
+                    let data = rebuilt.take(plan.id, &old).unwrap_or_else(|| {
+                        Arc::new(convert_segment(
+                            &old,
+                            plans,
+                            &table.layouts,
+                            &plan.layouts,
+                            &self.dicts,
+                            &mut rebuilt.dicts,
+                            generation,
+                        ))
+                    });
                     self.versions += 1;
                     let view = &mut table.segments[i];
                     view.data = data;
@@ -1060,16 +1163,42 @@ impl Store {
                 ColumnType::Date => (now - keep).div_euclid(86_400_000_000),
                 _ => now - keep,
             };
+            // a dictionary-encoded time (dates are, by default): whether each
+            // code's value is past the window, NULL's being neither
+            let past: Option<Vec<Option<bool>>> = table.layouts[column].dict.map(|id| {
+                let Some(dict) = self.dicts.get(&id) else {
+                    return Vec::new();
+                };
+                (0..=dict.len())
+                    .map(|code| match dict.get(code) {
+                        DictValue::Int(v) => Some(v < i128::from(cutoff)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let expired_whole = |s: &SegmentView| match &past {
+                None => s.data.columns[column]
+                    .range()
+                    .is_some_and(|(_, max)| max < cutoff),
+                // stops at the first row still in the window: soon, unless
+                // the segment is due
+                Some(past) => {
+                    let mut timed = false;
+                    (0..s.data.rows as usize).all(|row| {
+                        let Raw::Code(code) = s.data.columns[column].get(row) else {
+                            return false;
+                        };
+                        let past = past.get(code as usize).copied().flatten();
+                        timed |= past.is_some();
+                        past != Some(false)
+                    }) && timed
+                }
+            };
             let old: Vec<(u64, u32)> = table
                 .segments
                 .iter()
-                .filter(|s| s.data.sealed && table.layouts[column].dict.is_none())
-                .filter(|s| {
-                    s.data.columns[column]
-                        .range()
-                        .is_some_and(|(_, max)| max < cutoff)
-                })
-                .filter(|s| s.deletes.len() < u64::from(s.data.rows))
+                .filter(|s| s.data.sealed && s.deletes.len() < u64::from(s.data.rows))
+                .filter(|s| expired_whole(s))
                 .map(|s| (s.data.start, s.data.rows))
                 .collect();
             for (start, rows) in old {

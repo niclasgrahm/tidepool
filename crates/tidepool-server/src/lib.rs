@@ -254,17 +254,19 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// documented path this listener doesn't serve (`/metrics` on the public
 /// one) is a JSON 404, never the UI.
 pub fn router_on(state: Arc<AppState>, listener: Listener) -> Router {
-    api_router_on(Arc::clone(&state), listener).fallback(move |method, uri: axum::http::Uri| {
-        let response = if endpoints::documented(uri.path()) {
-            handlers::api_error(
-                axum::http::StatusCode::NOT_FOUND,
-                format!("`{}` isn't served on this listener", uri.path()),
-            )
-        } else {
-            ui::serve(&state, &method, &uri)
-        };
-        async move { response }
-    })
+    api_router_on(Arc::clone(&state), listener).fallback(
+        move |method, uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+            let response = if endpoints::documented(uri.path()) {
+                handlers::api_error(
+                    axum::http::StatusCode::NOT_FOUND,
+                    format!("`{}` isn't served on this listener", uri.path()),
+                )
+            } else {
+                ui::serve(&state, &method, &uri, &headers)
+            };
+            async move { response }
+        },
+    )
 }
 
 /// Levels `serve` may leave open away from loopback because the operator

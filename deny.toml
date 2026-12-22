@@ -43,6 +43,10 @@ ignore = [
   # through Leptos (either_of, reactive_graph, tachys), so the fix is upstream;
   # Kayak ignores the same one. assessed 2026-10-07
   { id = "RUSTSEC-2024-0436", reason = "paste, transitive through leptos; unmaintained, not vulnerable" },
+  # Also only a notice that the crate is unmaintained, with no version that
+  # fixes it. Our own dates use it, and so do arrow and DuckDB's crate, so
+  # moving our code off it would not remove it. assessed 2026-12-22
+  { id = "RUSTSEC-2026-0543", reason = "chrono, direct and through arrow; unmaintained, not vulnerable" },
 ]
 
 [bans]

@@ -7,6 +7,7 @@
 
 mod assoc;
 mod cache;
+mod compute;
 mod derived;
 mod exec;
 mod fast;
