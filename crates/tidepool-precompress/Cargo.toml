@@ -1,0 +1,21 @@
+[package]
+name = "tidepool-precompress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+# Copyleft side of the split: see licensing.md.
+license = "AGPL-3.0-or-later"
+# A build tool for this repository: trunk runs it after building the UI.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+brotli = "8"
+flate2 = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

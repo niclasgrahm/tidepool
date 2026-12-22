@@ -315,6 +315,7 @@ tidepool/
 │   ├── tidepool-engine/          # selection engine, aggregate states, executor, caches, subscription manager
 │   ├── tidepool-protocol/        # [Apache-2.0] wire types (shared with the wasm frontend), the endpoint table, Arrow frame encoding
 │   ├── tidepool-server/          # axum: ingest, query, admin/config, WebSocket, MCP, static assets, auth
+│   ├── tidepool-precompress/     # build tool: a .br and .gz beside each UI asset, run by trunk
 │   ├── tidepool-oracle/          # test-only: DuckDB reference evaluator + random model/data/query generators
 │   └── tidepool/                 # the binary: CLI (serve, validate, plan, init) wiring it all together
 ├── frontend/                     # Leptos CSR app (tidepool-frontend), built by trunk into frontend/dist
@@ -437,7 +438,7 @@ to a background job is a later optimisation.
 
 #### Epochs and snapshots
 
-- The writer applies batches to the tail and dirty state. The epoch ticker fires every `epoch_interval`. If anything changed, it publishes a new `Snapshot` (via `ArcSwap`) that contains, per table:
+- The writer applies batches to the tail and dirty state. The epoch ticker fires every `epoch_interval`. An overdue tick goes before the next batch, so a queue that never empties can't hold epochs, retention or the background fsync back. If anything changed, it publishes a new `Snapshot` (via `ArcSwap`) that contains, per table:
   - the `Arc` list of sealed segments with their delete-bitmap versions
   - the tail watermark
   - the tail delete bitmap
@@ -476,7 +477,7 @@ query:   ?wait=visible                (respond only after the rows' epoch is pub
 ### 4.6 Retention
 
 A background job runs per table that has `retention` and `event_time`:
-- **Sealed segments** whose `event_time` zone-map max is older than the retention window are dropped whole. Cheap: drop the file and remove the segment from the snapshot at the next epoch.
+- **Sealed segments** whose `event_time` zone-map max is older than the retention window are dropped whole. Cheap: drop the file and remove the segment from the snapshot at the next epoch. An `event_time` that is dictionary-encoded, as dates are by default, has no such max (its codes are in order of arrival): the segment's own codes are looked up instead, and it goes when all of them are past.
 - **Tail rows** are never dropped individually in v1.
 
 Dictionaries are not compacted in v1, so codes of expired values stay. Dictionary compaction (rebuild + remap at sealing time) is a later item.
@@ -1272,7 +1273,7 @@ A change to `auth`, `listen` or `agents` in `tidepool.yaml` is class **security*
   - signals hold `{model, selection, frames by epoch}`; a frame is applied to all of them at once (D11)
   - charts are fed a data memo; the layout for the new data is reached over 300 ms from wherever the drawing is (bars matched by category, points by period), and drawn at once on a resize or under `prefers-reduced-motion`
 - **Build:**
-  - `just frontend` = `trunk build --release` in `frontend/` → `frontend/dist` (hashed files under `assets/`, which the server caches as immutable)
+  - `just frontend` = `trunk build --release` in `frontend/` → `frontend/dist` (hashed files under `assets/`, which the server caches as immutable). A trunk hook runs `tidepool-precompress`, which puts a `.br` and a `.gz` beside each asset; the server sends the one `Accept-Encoding` asks for, so nothing is compressed per request
   - `just build` = `just frontend`, then `cargo build --release -p tidepool --features embed-assets`
   - the `tidepool-server` crate embeds `frontend/dist` with `rust-embed` behind the `embed-assets` feature. It's off by default so `cargo check` never needs a frontend build (same reasoning as Kayak).
   - dev: `just dev` runs the server on :7070 and `trunk serve` on :7080 with hot reload, proxying `/v1` to the server
