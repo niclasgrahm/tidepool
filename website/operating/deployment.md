@@ -65,6 +65,9 @@ just build
 
 The [command line reference](/reference/cli) lists every command and flag.
 
+The binary contains the UI, already compressed with brotli and gzip. A reverse
+proxy does not have to compress it again.
+
 ## memory
 
 tidepool keeps all data in memory. An `orders` row of the retail example
