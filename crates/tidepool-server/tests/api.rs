@@ -524,6 +524,7 @@ async fn metrics_count_what_happened_in_the_prometheus_format() {
         "tidepool_rows_written_total{table=\"customers\",credential=\"ingest\"} 1",
         "tidepool_ingest_requests_total{table=\"customers\",op=\"write\",status=\"200\"} 1",
         "# TYPE tidepool_epoch_publish_seconds summary",
+        "tidepool_engine_answers_total{from=\"shared\"} 0",
     ] {
         assert!(text.contains(wanted), "no `{wanted}` in:\n{text}");
     }

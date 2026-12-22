@@ -1388,7 +1388,17 @@ impl Incremental {
     /// Bytes held, roughly: for the engine's budget.
     pub(crate) fn bytes(&self) -> usize {
         let bits: usize = self.shared.iter().flatten().map(Bitset::bytes).sum();
-        bits + self.partial.rows.len() * 8 * (1 + self.partial.states.len())
+        let deletes = self.deleted.serialized_size();
+        let segments = self.segments.len() * size_of::<Was>();
+        let keys = self.partial.keys.len() * size_of::<Key>()
+            + self.partial.lookup.capacity() * size_of::<(Key, u32)>();
+        let states: usize = self.partial.states.iter().map(State::bytes).sum();
+        bits + deletes + segments + keys + self.partial.rows.len() * 8 + states
+    }
+
+    /// The relationship maps it was built with.
+    pub(crate) fn maps(&self) -> impl Iterator<Item = &Arc<Map>> {
+        self.inputs.maps.iter().flatten()
     }
 }
 
@@ -1468,6 +1478,32 @@ impl State {
             (AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop, ..) => {
                 Self::Moments(Vec::new())
             }
+        }
+    }
+
+    /// Bytes held, roughly.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Count(v) => size_of_val(&v[..]),
+            Self::SumInt(v, n) | Self::AvgInt(v, n) => size_of_val(&v[..]) + size_of_val(&n[..]),
+            Self::SumFloat(v, n) | Self::AvgFloat(v, n) => {
+                size_of_val(&v[..]) + size_of_val(&n[..])
+            }
+            Self::Min(v) | Self::Max(v) => size_of_val(&v[..]),
+            Self::DistinctCodes(sets) => {
+                let held: usize = sets.iter().map(RoaringBitmap::serialized_size).sum();
+                held + size_of_val(&sets[..])
+            }
+            Self::DistinctNumbers(sets) => {
+                let held: usize = sets.iter().map(HashSet::capacity).sum();
+                held * size_of::<i64>() + size_of_val(&sets[..])
+            }
+            Self::Quantile(v) => {
+                let held: usize = v.iter().map(crate::stats::Counted::bytes).sum();
+                held + size_of_val(&v[..])
+            }
+            Self::Moments(v) => size_of_val(&v[..]),
+            Self::Arg(_, v) => size_of_val(&v[..]),
         }
     }
 
@@ -3717,8 +3753,7 @@ metrics:
         };
         let mut store = Store::with_seal_rows(Arc::clone(&model), 4);
         let caches = Caches::new(1 << 20);
-        let mut kept: Option<Incremental> = None;
-        // whether the answer kept from the last step could be brought up to
+        // whether the answer kept (as an engine keeps it) from the last step could be brought up to
         // date, having checked it against one made from nothing
         let mut step = |table: &str, rows: &str| {
             let snapshot = write(&mut store, &model, table, rows);
@@ -3742,7 +3777,10 @@ metrics:
                 answer.sort_by(|a, b| a.0[0].sort_cmp(&b.0[0]));
                 (fits, answer)
             };
-            let (fits, answer) = run(Some(&caches), Some(&mut kept));
+            caches.sweep(snapshot.epoch);
+            let mut turn = caches.anchor("orders".into());
+            let (fits, answer) = run(Some(&caches), Some(&mut turn.kept));
+            drop(turn);
             assert_eq!(answer, run(None, None).1, "after {rows}");
             fits
         };

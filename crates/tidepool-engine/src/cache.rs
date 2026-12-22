@@ -26,9 +26,15 @@
 //!   one segment, noted as a condition reads it, so the next range over a
 //!   column that rises with time skips what it can't match.
 //! - **Results**, per epoch: a selection toggled back is answered at once.
+//! - **Anchor answers**, brought up to date from epoch to epoch by one query
+//!   at a time ([`AnchorTurn`]).
+//!
+//! What can be large has a budget in bytes, and its total is kept as things
+//! come and go, so checking it never walks the entries.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 
 use tidepool_expr::{Expr, Scalar};
 use tidepool_model::ir::Model;
@@ -36,6 +42,7 @@ use tidepool_store::dict::DictSnapshot;
 use tidepool_store::store::{ColumnLayout, DictId, SegmentData, SegmentView, TableSnapshot};
 
 use crate::derived::DerivedDict;
+use crate::flight::may_wait;
 use crate::lru::Lru;
 use crate::text::Needle;
 use crate::values::Values;
@@ -63,23 +70,30 @@ impl Narrow {
 /// A related field's codes for every row of one anchor segment, by morsel.
 pub(crate) struct JoinColumn {
     chunks: Box<[OnceLock<Narrow>]>,
+    /// What every join column holds together.
+    held: Arc<AtomicUsize>,
 }
 
 impl JoinColumn {
-    fn new(rows: usize) -> Self {
+    fn new(rows: usize, held: &Arc<AtomicUsize>) -> Self {
         Self {
             chunks: (0..rows.div_ceil(MORSEL))
                 .map(|_| OnceLock::new())
                 .collect(),
+            held: Arc::clone(held),
         }
     }
 
     /// The chunk holding rows from `start` (a multiple of [`MORSEL`]),
     /// built by `build` the first time.
     pub(crate) fn chunk(&self, start: usize, build: impl FnOnce() -> Narrow) -> Option<&Narrow> {
-        self.chunks
-            .get(start / MORSEL)
-            .map(|c| c.get_or_init(build))
+        self.chunks.get(start / MORSEL).map(|c| {
+            c.get_or_init(|| {
+                let chunk = build();
+                self.held.fetch_add(chunk.bytes(), Ordering::Relaxed);
+                chunk
+            })
+        })
     }
 
     fn bytes(&self) -> usize {
@@ -91,6 +105,12 @@ impl JoinColumn {
     }
 }
 
+impl Drop for JoinColumn {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes(), Ordering::Relaxed);
+    }
+}
+
 /// The rows of one segment's string column containing a needle: a bitset
 /// per morsel (bit `r` for the morsel's row `r`), filled on first read.
 pub(crate) struct TextHits {
@@ -99,25 +119,37 @@ pub(crate) struct TextHits {
     /// Hits of a needle this one contains, when it was cached: in a morsel
     /// it has, only its hits need searching.
     pub wider: Option<Arc<TextHits>>,
+    /// What all text hits hold together.
+    held: Arc<AtomicUsize>,
 }
 
 impl TextHits {
-    fn new(rows: usize, needle: Arc<Needle>, wider: Option<Arc<TextHits>>) -> Self {
+    fn new(
+        rows: usize,
+        needle: Arc<Needle>,
+        wider: Option<Arc<TextHits>>,
+        held: &Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             needle,
             chunks: (0..rows.div_ceil(MORSEL))
                 .map(|_| OnceLock::new())
                 .collect(),
             wider,
+            held: Arc::clone(held),
         }
     }
 
     /// The bits of the morsel from `start` (a multiple of [`MORSEL`]),
     /// built by `build` the first time.
     pub(crate) fn chunk(&self, start: usize, build: impl FnOnce() -> Box<[u64]>) -> Option<&[u64]> {
-        self.chunks
-            .get(start / MORSEL)
-            .map(|c| &**c.get_or_init(build))
+        self.chunks.get(start / MORSEL).map(|c| {
+            &**c.get_or_init(|| {
+                let bits = build();
+                self.held.fetch_add(bits.len() * 8, Ordering::Relaxed);
+                bits
+            })
+        })
     }
 
     /// The bits of the morsel from `start`, if they were built.
@@ -134,6 +166,12 @@ impl TextHits {
             .filter_map(OnceLock::get)
             .map(|b| b.len() * 8)
             .sum()
+    }
+}
+
+impl Drop for TextHits {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes(), Ordering::Relaxed);
     }
 }
 
@@ -187,7 +225,8 @@ pub(crate) struct MapKey {
     pub variant: String,
 }
 
-/// The newest map of a one-hop path, whatever its table was then.
+/// The newest map of a path, whatever its tables were then. Those of one
+/// hop can grow into the next.
 struct Latest {
     /// A model change can rebuild dictionaries, and so change codes.
     model: Weak<Model>,
@@ -259,14 +298,18 @@ struct Inner {
     /// Keyed by the dictionary's generation too: a model change can build
     /// a new dictionary under an old id.
     derived: HashMap<(DictId, u32, String), Arc<DerivedDict>>,
-    /// Anchor answers kept to be brought up to date, by plan, with the
-    /// tick they were last used at.
-    anchors: HashMap<String, (u64, Incremental)>,
-    /// `rows` answers kept the same way.
+    /// Anchor answers kept to be brought up to date, by plan.
+    anchors: Lru<Incremental>,
+    /// The plans whose answers are being brought up to date.
+    busy: HashSet<String>,
+    /// `rows` answers kept to be brought up to date, by plan, with the tick
+    /// they were last used at.
     rows: HashMap<String, (u64, crate::rows::Kept)>,
     tick: u64,
-    /// (epoch, query) → answer, oldest first; only the newest epoch's.
-    results: VecDeque<((u64, String), ResultSet)>,
+    /// Answers by query; only the newest epoch's.
+    results: (u64, Lru<Arc<ResultSet>>),
+    /// The epoch entries were last swept at.
+    swept: Option<u64>,
     /// Messages along relationships for selections flowing both ways
     /// (`assoc`), by (relationship, selection); only the newest epoch's.
     messages: (u64, HashMap<String, Arc<crate::query::ValueSet>>),
@@ -278,19 +321,70 @@ pub(crate) struct Caches {
     inner: Mutex<Inner>,
     /// Join columns are dropped (all of them, for now) past this many bytes.
     join_budget: usize,
+    /// Bytes held by join columns and by text hits, those dropped from here
+    /// but still being read included.
+    join_held: Arc<AtomicUsize>,
+    text_held: Arc<AtomicUsize>,
+    /// Told when a plan's answer is no longer `busy`.
+    freed: Condvar,
 }
 
-/// Anchor answers kept to be brought up to date, at most.
-const ANCHORS: usize = 256;
+/// The turn to bring one anchor plan's answer up to date. `kept` is what
+/// there was, and what's in it when this is dropped is kept.
+///
+/// One at a time per plan: a query asking for the same plan meanwhile would
+/// find nothing kept, and scan the whole table.
+pub(crate) struct AnchorTurn<'a> {
+    caches: &'a Caches,
+    key: String,
+    pub kept: Option<Incremental>,
+    /// Whether others wait for this one (or this one couldn't wait).
+    holds: bool,
+}
 
-/// Results kept per epoch.
-const RESULTS: usize = 256;
+impl Drop for AnchorTurn<'_> {
+    fn drop(&mut self) {
+        // half brought up to date by a panic, it's worth nothing
+        let kept = self.kept.take().filter(|_| !std::thread::panicking());
+        let kept = kept.map(|k| (k.bytes(), k));
+        let mut inner = self.caches.lock();
+        if self.holds {
+            inner.busy.remove(&self.key);
+        }
+        // a newer one kept meanwhile wins
+        if let Some((bytes, kept)) = kept
+            && inner
+                .anchors
+                .get(&self.key)
+                .is_none_or(|k| k.epoch() <= kept.epoch())
+        {
+            let key = std::mem::take(&mut self.key);
+            inner.anchors.put(key, kept, bytes, self.caches.join_budget);
+        }
+        drop(inner);
+        self.caches.freed.notify_all();
+    }
+}
+
+/// `rows` answers kept to be brought up to date, at most.
+const ROWS: usize = 256;
+
+/// Bytes of an epoch's results kept, at most.
+const RESULT_BYTES: usize = 64 << 20;
 
 /// Bytes of text hits kept, at most: 64 MB is a search over 512M rows.
 const TEXT_BYTES: usize = 64 << 20;
 
 /// Bytes of fields' values kept, at most.
 const VALUES_BYTES: usize = 64 << 20;
+
+/// Bytes of a value's text, which it holds outside itself.
+fn text_of(value: &Scalar) -> usize {
+    match value {
+        Scalar::String(text) => text.capacity(),
+        _ => 0,
+    }
+}
 
 fn address<T: ?Sized>(arc: &Arc<T>) -> usize {
     Arc::as_ptr(arc).cast::<()>() as usize
@@ -301,6 +395,9 @@ impl Caches {
         Self {
             inner: Mutex::new(Inner::default()),
             join_budget,
+            join_held: Arc::default(),
+            text_held: Arc::default(),
+            freed: Condvar::new(),
         }
     }
 
@@ -355,16 +452,14 @@ impl Caches {
             None => build()?,
         });
         let mut inner = self.lock();
-        if tables.len() == 1 {
-            inner.latest.insert(
-                latest,
-                Latest {
-                    model: Arc::downgrade(model),
-                    map: Arc::clone(&map),
-                    seen: Arc::new(Seen::new(table)),
-                },
-            );
-        }
+        inner.latest.insert(
+            latest,
+            Latest {
+                model: Arc::downgrade(model),
+                map: Arc::clone(&map),
+                seen: Arc::new(Seen::new(table)),
+            },
+        );
         inner.maps.insert(
             key,
             MapEntry {
@@ -468,7 +563,7 @@ impl Caches {
         {
             return Arc::clone(&entry.column);
         }
-        let column = Arc::new(JoinColumn::new(segment.rows as usize));
+        let column = Arc::new(JoinColumn::new(segment.rows as usize, &self.join_held));
         inner.joins.insert(
             key,
             JoinEntry {
@@ -543,6 +638,7 @@ impl Caches {
             segment.rows as usize,
             Arc::clone(needle),
             wider,
+            &self.text_held,
         ));
         inner.texts.insert(
             key,
@@ -580,18 +676,12 @@ impl Caches {
 
     pub(crate) fn keep_values(
         &self,
-        key: String,
+        key: &str,
         model: &Arc<Model>,
         tables: &[&Arc<TableSnapshot>],
         values: &Arc<Values>,
     ) {
-        let text: usize = values
-            .iter()
-            .map(|(v, _)| match v {
-                Scalar::String(text) => text.capacity(),
-                _ => 0,
-            })
-            .sum();
+        let text: usize = values.iter().map(|(v, _)| text_of(v)).sum();
         let bytes = text + values.capacity() * size_of::<(Scalar, i64)>();
         let entry = ValuesEntry {
             model: Arc::downgrade(model),
@@ -600,12 +690,24 @@ impl Caches {
         };
         let mut inner = self.lock();
         inner.values.retain(ValuesEntry::live);
-        inner.values.put(key, entry, bytes, VALUES_BYTES);
+        inner
+            .values
+            .put(key.to_string(), entry, bytes, VALUES_BYTES);
     }
 
-    /// Drop entries whose sources are gone, and join columns past budget.
-    pub(crate) fn sweep(&self) {
+    /// Drop entries whose sources are gone, and join columns and text hits
+    /// past their budgets. Sources go when an epoch replaces them, so once
+    /// per epoch is enough while the budgets hold.
+    pub(crate) fn sweep(&self, epoch: u64) {
+        let held = |bytes: &AtomicUsize| bytes.load(Ordering::Relaxed);
         let mut inner = self.lock();
+        if inner.swept == Some(epoch)
+            && held(&self.join_held) <= self.join_budget
+            && held(&self.text_held) <= TEXT_BYTES
+        {
+            return;
+        }
+        inner.swept = Some(epoch);
         inner
             .maps
             .retain(|_, e| e.tables.iter().all(|t| t.strong_count() > 0));
@@ -617,11 +719,22 @@ impl Caches {
         inner.hierarchies.retain(|_, e| e.table.strong_count() > 0);
         inner.key_indexes.retain(|_, (t, _)| t.strong_count() > 0);
         inner.values.retain(ValuesEntry::live);
+        // an answer is brought up to date from the map in use or the last
+        // one before it; with an older one it would only keep that alive
+        let maps: HashSet<usize> = inner
+            .maps
+            .values()
+            .map(|e| address(&e.map))
+            .chain(inner.latest.values().map(|l| address(&l.map)))
+            .collect();
+        inner
+            .anchors
+            .retain(|kept| kept.maps().all(|map| maps.contains(&address(map))));
         inner.texts.retain(|_, e| e.segment.strong_count() > 0);
         // the least recently used hits past their budget (a narrower
         // needle's `wider` keeps what it uses alive meanwhile)
-        let mut held: usize = inner.texts.values().map(|e| e.hits.bytes()).sum();
-        if held > TEXT_BYTES {
+        let mut text = held(&self.text_held);
+        if text > TEXT_BYTES {
             let mut ticks: Vec<(u64, TextKey)> = inner
                 .texts
                 .iter()
@@ -629,78 +742,67 @@ impl Caches {
                 .collect();
             ticks.sort_unstable();
             for (_, key) in ticks {
-                if held <= TEXT_BYTES {
+                if text <= TEXT_BYTES {
                     break;
                 }
                 if let Some(entry) = inner.texts.remove(&key) {
-                    held = held.saturating_sub(entry.hits.bytes());
+                    text = text.saturating_sub(entry.hits.bytes());
                 }
             }
         }
-        let bytes: usize = inner.joins.values().map(|e| e.column.bytes()).sum();
-        if bytes > self.join_budget {
+        if held(&self.join_held) > self.join_budget {
             inner.joins.clear();
         }
     }
 
-    pub(crate) fn result(&self, epoch: u64, query: &str) -> Option<ResultSet> {
-        self.lock()
-            .results
+    pub(crate) fn result(&self, epoch: u64, query: &str) -> Option<Arc<ResultSet>> {
+        let mut inner = self.lock();
+        let (of, results) = &mut inner.results;
+        (*of == epoch)
+            .then(|| results.get(query).map(Arc::clone))
+            .flatten()
+    }
+
+    pub(crate) fn keep_result(&self, epoch: u64, query: &str, result: &Arc<ResultSet>) {
+        let bytes = result
+            .rows
             .iter()
-            .find(|((e, q), _)| *e == epoch && q == query)
-            .map(|(_, r)| r.clone())
-    }
-
-    pub(crate) fn keep_result(&self, epoch: u64, query: String, result: ResultSet) {
+            .map(|row| {
+                size_of::<Vec<Scalar>>()
+                    + row.capacity() * size_of::<Scalar>()
+                    + row.iter().map(text_of).sum::<usize>()
+            })
+            .sum();
         let mut inner = self.lock();
+        let (of, results) = &mut inner.results;
+        if *of > epoch {
+            return;
+        }
         // a newer epoch makes every older answer stale
-        inner.results.retain(|((e, _), _)| *e >= epoch);
-        if inner.results.iter().any(|((e, _), _)| *e > epoch) {
-            return;
+        if *of < epoch {
+            (*of, *results) = (epoch, Lru::default());
         }
-        if inner.results.len() >= RESULTS {
-            inner.results.pop_front();
-        }
-        inner.results.push_back(((epoch, query), result));
+        results.put(query.to_string(), Arc::clone(result), bytes, RESULT_BYTES);
     }
 
-    /// The kept answer for an anchor plan, taken out while it's brought up
-    /// to date (a query running meanwhile computes its own).
-    pub(crate) fn take_anchor(&self, key: &str) -> Option<Incremental> {
-        self.lock().anchors.remove(key).map(|(_, kept)| kept)
-    }
-
-    /// Keep an anchor answer; the least recently used go past the budget.
-    pub(crate) fn keep_anchor(&self, key: String, kept: Incremental) {
+    /// The turn to bring the anchor plan `key`'s answer up to date, once
+    /// whoever has it is done. Nothing is waited for while holding one, so
+    /// turns can't wait for each other.
+    pub(crate) fn anchor(&self, key: String) -> AnchorTurn<'_> {
         let mut inner = self.lock();
-        inner.tick += 1;
-        let tick = inner.tick;
-        // a newer one kept meanwhile wins
-        if inner
-            .anchors
-            .get(&key)
-            .is_some_and(|(_, k)| k.epoch() > kept.epoch())
-        {
-            return;
+        while inner.busy.contains(&key) && may_wait() {
+            inner = self
+                .freed
+                .wait(inner)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        inner.anchors.insert(key, (tick, kept));
-        while inner.anchors.len() > ANCHORS
-            || inner
-                .anchors
-                .values()
-                .map(|(_, k)| k.bytes())
-                .sum::<usize>()
-                > self.join_budget
-        {
-            let Some(oldest) = inner
-                .anchors
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            inner.anchors.remove(&oldest);
+        let holds = inner.busy.insert(key.clone());
+        let kept = inner.anchors.remove(&key);
+        AnchorTurn {
+            caches: self,
+            key,
+            kept,
+            holds,
         }
     }
 
@@ -710,7 +812,7 @@ impl Caches {
         self.lock().rows.remove(key).map(|(_, kept)| kept)
     }
 
-    /// Keep a `rows` answer; the least recently used go past [`ANCHORS`].
+    /// Keep a `rows` answer; the least recently used go past [`ROWS`].
     pub(crate) fn keep_rows(&self, key: String, kept: crate::rows::Kept) {
         let mut inner = self.lock();
         inner.tick += 1;
@@ -723,7 +825,7 @@ impl Caches {
             return;
         }
         inner.rows.insert(key, (tick, kept));
-        if inner.rows.len() > ANCHORS
+        if inner.rows.len() > ROWS
             && let Some(oldest) = inner
                 .rows
                 .iter()
@@ -751,25 +853,72 @@ impl Caches {
         inner.messages.1.insert(key, set);
     }
 
-    /// Bytes held by join columns, kept answers, text hits and fields' values.
+    /// Bytes held by join columns, text hits, kept answers, results and
+    /// fields' values.
     pub(crate) fn bytes(&self) -> usize {
         let inner = self.lock();
-        inner
-            .joins
-            .values()
-            .map(|e| e.column.bytes())
-            .sum::<usize>()
-            + inner
-                .anchors
-                .values()
-                .map(|(_, k)| k.bytes())
-                .sum::<usize>()
-            + inner.texts.values().map(|e| e.hits.bytes()).sum::<usize>()
+        self.join_bytes()
+            + self.text_held.load(Ordering::Relaxed)
+            + inner.anchors.bytes()
+            + inner.results.1.bytes()
             + inner.values.bytes()
     }
 
     /// Bytes held by join columns, for status pages and tests.
     pub(crate) fn join_bytes(&self) -> usize {
-        self.lock().joins.values().map(|e| e.column.bytes()).sum()
+        self.join_held.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn an_anchors_answer_is_brought_up_to_date_by_one_at_a_time() {
+        for panics in [false, true] {
+            let caches = &Caches::new(1 << 20);
+            std::thread::scope(|scope| {
+                let turn = caches.anchor("a".into());
+                // another plan's isn't held up
+                drop(caches.anchor("b".into()));
+                let (got, waiting) = mpsc::channel();
+                scope.spawn(move || {
+                    let turn = caches.anchor("a".into());
+                    let _ = got.send(turn.holds);
+                });
+                assert!(
+                    waiting.recv_timeout(Duration::from_millis(50)).is_err(),
+                    "it should wait"
+                );
+                // one of the pool's threads never does
+                assert!(!rayon::scope(|_| caches.anchor("a".into()).holds));
+                let _ = scope
+                    .spawn(move || {
+                        let _turn = turn;
+                        assert!(!panics, "planted: the scan fails");
+                    })
+                    .join();
+                assert_eq!(waiting.recv_timeout(Duration::from_secs(20)), Ok(true));
+            });
+            assert!(caches.lock().busy.is_empty());
+        }
+    }
+
+    #[test]
+    fn join_columns_are_counted_as_they_fill_and_go() {
+        let held = Arc::default();
+        let column = JoinColumn::new(2 * MORSEL, &held);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
+        for _ in 0..2 {
+            let chunk = column.chunk(MORSEL, || Narrow::U16(vec![0; MORSEL].into()));
+            assert!(chunk.is_some());
+            assert_eq!(held.load(Ordering::Relaxed), 2 * MORSEL, "counted once");
+        }
+        drop(column);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
     }
 }

@@ -11,10 +11,11 @@
 //! selection cut down to the fields that can change it
 //! ([`tidepool_engine::relevant`]). Sessions showing the same thing then ask
 //! the same question, which the engine answers once per epoch (its result
-//! cache), and keeps up to date incrementally (its kept anchors).
+//! cache; asked at the same moment, one waits for the other), and keeps up
+//! to date incrementally (its kept anchors).
 //!
 //! An epoch loop refreshes every live session when a new epoch is
-//! published. It always takes the newest snapshot, so a slow refresh skips
+//! published, a few at a time, all from the one snapshot. It always takes the newest snapshot, so a slow refresh skips
 //! epochs rather than falling behind (coalescing); a selection change is
 //! answered right away, outside the loop (interactive first).
 //!
@@ -28,7 +29,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -404,9 +405,7 @@ impl Hub {
                 follow(state, &session, &previous, &snapshot, now);
             }
         }
-        for session in self.sessions() {
-            refresh(state, &session, &snapshot);
-        }
+        refresh_each(state, &self.sessions(), &snapshot);
     }
 
     /// Refresh the sessions whose windows the clock has moved into a new
@@ -445,11 +444,9 @@ impl Hub {
                 .iter()
                 .any(|m| m.time_window.is_some())
         {
-            for session in self.sessions() {
-                if !rolled.contains(&session.id) {
-                    refresh(state, &session, &snapshot);
-                }
-            }
+            let mut others = self.sessions();
+            others.retain(|session| !rolled.contains(&session.id));
+            refresh_each(state, &others, &snapshot);
         }
     }
 
@@ -1237,6 +1234,37 @@ fn content_of(frame: &VisualFrame) -> u64 {
     ))
 }
 
+/// Sessions brought up to date at once, at most: beyond a few, what they
+/// compute (in parallel itself) only competes for the same cores, with
+/// selection changes too.
+const REFRESHING: usize = 8;
+
+/// [`refresh`] every one of `sessions` as of the same `snapshot`, several at
+/// a time. Where they ask the same question the engine answers it once.
+fn refresh_each(state: &AppState, sessions: &[Arc<Session>], snapshot: &Arc<Snapshot>) {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    each(sessions, cores.div_ceil(2).min(REFRESHING), |session| {
+        refresh(state, session, snapshot);
+    });
+}
+
+/// `work` on every item, on up to `workers` threads: this one, and others of
+/// its own rather than rayon's, which must never wait for one another.
+fn each<T: Sync>(items: &[T], workers: usize, work: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    let run = || {
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            work(item);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers.min(items.len()) {
+            scope.spawn(run);
+        }
+        run();
+    });
+}
+
 /// Send a session what changed on its dashboard as of `snapshot`, as one
 /// frame. When nothing did, a frame without content says so for a new epoch
 /// (what's on screen is as fresh as that); otherwise nothing is sent, nor
@@ -1503,6 +1531,8 @@ fn start(state: &Arc<AppState>) {
     let mut epochs = state.writer.epochs();
     tokio::spawn(async move {
         let mut status = tokio::time::interval(Duration::from_secs(1));
+        // after a slow refresh, one tick: not every tick it held up
+        status.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 changed = epochs.changed() => {
@@ -1638,6 +1668,28 @@ async fn send(socket: &mut WebSocket, message: &ServerMessage) -> Result<(), axu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_items_are_worked_on_at_once_and_each_one_once() {
+        for (items, workers) in [(20, 4), (1, 4), (3, 1), (0, 4)] {
+            let items: Vec<usize> = (0..items).collect();
+            let together = workers.min(items.len());
+            // the first ones wait for each other: one at a time never ends
+            let all_in = std::sync::Barrier::new(together.max(1));
+            let done: Vec<AtomicUsize> = items.iter().map(|_| AtomicUsize::new(0)).collect();
+            let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            each(&items, workers, |i| {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if *i < together {
+                    all_in.wait();
+                }
+                done[*i].fetch_add(1, Ordering::SeqCst);
+                now.fetch_sub(1, Ordering::SeqCst);
+            });
+            assert!(done.iter().all(|n| n.load(Ordering::SeqCst) == 1));
+            assert_eq!(most.load(Ordering::SeqCst), together);
+        }
+    }
 
     #[test]
     fn a_selection_change_drops_what_came_after_it() {

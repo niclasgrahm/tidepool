@@ -198,7 +198,7 @@ pub(crate) fn tree(
     // the measure per depth on screen: a ratio isn't the sum of the level
     // below, so each level is grouped by itself
     let depths: BTreeSet<u32> = shown.iter().map(|i| nodes[*i].depth).collect();
-    let mut levels: BTreeMap<u32, ResultSet> = BTreeMap::new();
+    let mut levels: BTreeMap<u32, Arc<ResultSet>> = BTreeMap::new();
     for depth in depths {
         if let Some(answer) = measures(state, snapshot, filter, &others, Some(depth))? {
             levels.insert(depth, answer);
@@ -326,7 +326,7 @@ fn measures(
     filter: &Filter,
     others: &Selection,
     level: Option<u32>,
-) -> Result<Option<ResultSet>, QueryError> {
+) -> Result<Option<Arc<ResultSet>>, QueryError> {
     let Some(metric) = filter.measure else {
         return Ok(None);
     };

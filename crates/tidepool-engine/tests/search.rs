@@ -149,7 +149,7 @@ fn agreed(snapshot: &Snapshot, engine: &Engine, query: &RowsQuery) -> Vec<i64> {
         Err(e) => panic!("rows cached: {e}"),
     };
     assert_eq!(fast, general, "fast and general rows differ");
-    assert_eq!(fast, cached, "fast and cached rows differ");
+    assert_eq!(fast, *cached, "fast and cached rows differ");
     ids(&fast)
 }
 
@@ -280,7 +280,10 @@ fn a_search_is_a_selection_for_every_metric() {
             for (path, answer) in [
                 ("fast", run(snapshot, &query)),
                 ("general", run_general(snapshot, &query)),
-                ("cached", engine.run(snapshot, &query)),
+                (
+                    "cached",
+                    engine.run(snapshot, &query).map(Arc::unwrap_or_clone),
+                ),
             ] {
                 match answer {
                     Ok(answer) => assert_eq!(answer.rows, want, "{path}, `{text}`"),
@@ -353,6 +356,85 @@ fn a_fields_values_are_kept_while_the_tables_they_come_from_are_unchanged() {
 }
 
 #[test]
+fn join_columns_past_their_budget_go_within_an_epoch_too() {
+    let model = model();
+    let mut store = Store::new(Arc::clone(&model));
+    write(
+        &mut store,
+        "services",
+        Op::Write,
+        r#"[{"key": "api", "team": "core"}, {"key": "web", "team": "front"}]"#,
+    );
+    write(&mut store, "logs", Op::Write, &lines(0, 40));
+    let snapshot = publish(&mut store);
+    let lines_by = |table: &str, name: &str| Query {
+        dimensions: vec![tidepool_engine::Dim::of(field(&model, table, name))],
+        metrics: model.metrics.iter().map(|m| m.id).collect(),
+        ..Query::default()
+    };
+    for (budget, kept) in [(1 << 20, true), (0, false)] {
+        let engine = Engine::new(budget);
+        assert!(engine.run(&snapshot, &lines_by("services", "team")).is_ok());
+        assert!(engine.join_bytes() > 0, "read through the relationship");
+        // nobody publishes: the next question is what finds it too much
+        assert!(engine.run(&snapshot, &lines_by("logs", "level")).is_ok());
+        assert_eq!(engine.join_bytes() > 0, kept);
+    }
+}
+
+#[test]
+fn answers_that_cant_be_brought_up_to_date_are_let_go() {
+    // the same questions, then two epochs that changed their own table or the
+    // one they read through a relationship, with one of them asked again in
+    // between: the others' map is then older than any kept
+    let held = |table: &str, changes: [&str; 2]| {
+        let model = model();
+        let mut store = Store::new(Arc::clone(&model));
+        write(
+            &mut store,
+            "services",
+            Op::Write,
+            r#"[{"key": "api", "team": "core"}, {"key": "web", "team": "front"}]"#,
+        );
+        write(&mut store, "logs", Op::Write, &lines(0, 40));
+        let snapshot = publish(&mut store);
+        let engine = Engine::default();
+        let by = |table: &str, name: &str, from: i64| Query {
+            dimensions: vec![tidepool_engine::Dim::of(field(&model, table, name))],
+            metrics: model.metrics.iter().map(|m| m.id).collect(),
+            selection: Selection(
+                [(
+                    field(&model, "logs", "id"),
+                    Condition::Range {
+                        from: Some(Scalar::Int(from)),
+                        to: None,
+                    },
+                )]
+                .into(),
+            ),
+            ..Query::default()
+        };
+        for from in 0..30 {
+            assert!(engine.run(&snapshot, &by("services", "team", from)).is_ok());
+        }
+        drop(snapshot);
+        for (change, again) in changes
+            .into_iter()
+            .zip([("services", "team"), ("logs", "level")])
+        {
+            write(&mut store, table, Op::Write, change);
+            let snapshot = publish(&mut store);
+            assert!(engine.run(&snapshot, &by(again.0, again.1, 0)).is_ok());
+        }
+        engine.cache_bytes()
+    };
+    let kept = held("logs", [&lines(40, 41), &lines(41, 42)]);
+    let changes = ["core", "front"].map(|t| format!(r#"[{{"key": "web", "team": "{t}"}}]"#));
+    let let_go = held("services", [&changes[0], &changes[1]]);
+    assert!(let_go * 4 < kept, "{let_go} of {kept} bytes left");
+}
+
+#[test]
 fn rows_that_went_with_their_segment_leave_a_kept_answer() {
     let model = model();
     let mut store = Store::with_seal_rows(Arc::clone(&model), 20);
@@ -376,7 +458,7 @@ fn rows_that_went_with_their_segment_leave_a_kept_answer() {
     // one engine sees every epoch, the other none of those in between
     let (every, some) = (Engine::default(), Engine::default());
     let count = |engine: &Engine, snapshot: &Snapshot| match engine.run(snapshot, &query) {
-        Ok(answer) => answer.rows,
+        Ok(answer) => answer.rows.clone(),
         Err(e) => panic!("{e}"),
     };
     assert_eq!(count(&every, &before), vec![vec![Scalar::Int(55)]]);
