@@ -934,6 +934,8 @@ result(view, selection, epoch) =
 2. **Partial cache:** `(agg_plan_hash, filter_hash, segment_id, seg_version, dim_version_vector) → Arc<PartialAgg>`
 3. **Result cache:** `(view_hash, selection_hash, epoch) → Arc<ResultFrame>`. This is shared by every session showing the same thing.
 
+A filter list's values and their rows are kept per (field, relevant selection) as long as every table they come from is the same `Arc`, so an epoch that didn't touch those tables costs a list nothing; its frame is built for the window on screen only.
+
 **The tail partial is incremental** for append-only tails: `partial(tail @ N) = merge(partial(tail @ N−1), aggregate(rows appended since N−1))`. When the tail has deletes since N−1 (upserts that replaced tail rows), recompute the tail partial. That costs at most one segment's worth of rows.
 
 **Invalidation rules:**

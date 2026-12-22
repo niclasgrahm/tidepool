@@ -20,6 +20,8 @@
 //!   segment contain a needle, a bitset per morsel filled the first time a
 //!   scan reads it. A needle that contains an earlier one searches only the
 //!   rows that one found.
+//! - **Values** of a field with their rows, as filter lists show them, per
+//!   selection: while every table they are computed from is unchanged.
 //! - **Morsel bounds**: the min and max of an integer column per morsel of
 //!   one segment, noted as a condition reads it, so the next range over a
 //!   column that rises with time skips what it can't match.
@@ -28,13 +30,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use tidepool_expr::Expr;
+use tidepool_expr::{Expr, Scalar};
 use tidepool_model::ir::Model;
 use tidepool_store::dict::DictSnapshot;
 use tidepool_store::store::{ColumnLayout, DictId, SegmentData, SegmentView, TableSnapshot};
 
 use crate::derived::DerivedDict;
+use crate::lru::Lru;
 use crate::text::Needle;
+use crate::values::Values;
 
 use crate::fast::{Incremental, MORSEL, Map, Seen};
 use crate::query::ResultSet;
@@ -221,8 +225,23 @@ struct TextEntry {
     tick: u64,
 }
 
+struct ValuesEntry {
+    model: Weak<Model>,
+    tables: Vec<Weak<TableSnapshot>>,
+    values: Arc<Values>,
+}
+
+impl ValuesEntry {
+    /// Whether everything they were computed from is still there.
+    fn live(&self) -> bool {
+        self.model.strong_count() > 0 && self.tables.iter().all(|t| t.strong_count() > 0)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
+    /// Fields' values, by (field, selection).
+    values: Lru<ValuesEntry>,
     /// Text hits by (segment, column, folded needle).
     texts: HashMap<TextKey, TextEntry>,
     maps: HashMap<MapKey, MapEntry>,
@@ -269,6 +288,9 @@ const RESULTS: usize = 256;
 
 /// Bytes of text hits kept, at most: 64 MB is a search over 512M rows.
 const TEXT_BYTES: usize = 64 << 20;
+
+/// Bytes of fields' values kept, at most.
+const VALUES_BYTES: usize = 64 << 20;
 
 fn address<T: ?Sized>(arc: &Arc<T>) -> usize {
     Arc::as_ptr(arc).cast::<()>() as usize
@@ -533,6 +555,54 @@ impl Caches {
         hits
     }
 
+    /// The values kept under `key` (a field and a selection), if they were
+    /// computed from `model` and these very `tables`.
+    pub(crate) fn values(
+        &self,
+        key: &str,
+        model: &Arc<Model>,
+        tables: &[&Arc<TableSnapshot>],
+    ) -> Option<Arc<Values>> {
+        let mut inner = self.lock();
+        let entry = inner.values.get(key)?;
+        let same = entry
+            .model
+            .upgrade()
+            .is_some_and(|m| Arc::ptr_eq(&m, model))
+            && entry.tables.len() == tables.len()
+            && entry
+                .tables
+                .iter()
+                .zip(tables)
+                .all(|(w, t)| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, t)));
+        same.then(|| Arc::clone(&entry.values))
+    }
+
+    pub(crate) fn keep_values(
+        &self,
+        key: String,
+        model: &Arc<Model>,
+        tables: &[&Arc<TableSnapshot>],
+        values: &Arc<Values>,
+    ) {
+        let text: usize = values
+            .iter()
+            .map(|(v, _)| match v {
+                Scalar::String(text) => text.capacity(),
+                _ => 0,
+            })
+            .sum();
+        let bytes = text + values.capacity() * size_of::<(Scalar, i64)>();
+        let entry = ValuesEntry {
+            model: Arc::downgrade(model),
+            tables: tables.iter().map(|t| Arc::downgrade(t)).collect(),
+            values: Arc::clone(values),
+        };
+        let mut inner = self.lock();
+        inner.values.retain(ValuesEntry::live);
+        inner.values.put(key, entry, bytes, VALUES_BYTES);
+    }
+
     /// Drop entries whose sources are gone, and join columns past budget.
     pub(crate) fn sweep(&self) {
         let mut inner = self.lock();
@@ -546,6 +616,7 @@ impl Caches {
         inner.latest.retain(|_, l| l.model.strong_count() > 0);
         inner.hierarchies.retain(|_, e| e.table.strong_count() > 0);
         inner.key_indexes.retain(|_, (t, _)| t.strong_count() > 0);
+        inner.values.retain(ValuesEntry::live);
         inner.texts.retain(|_, e| e.segment.strong_count() > 0);
         // the least recently used hits past their budget (a narrower
         // needle's `wider` keeps what it uses alive meanwhile)
@@ -680,7 +751,7 @@ impl Caches {
         inner.messages.1.insert(key, set);
     }
 
-    /// Bytes held by every cache: join columns and kept answers.
+    /// Bytes held by join columns, kept answers, text hits and fields' values.
     pub(crate) fn bytes(&self) -> usize {
         let inner = self.lock();
         inner
@@ -694,6 +765,7 @@ impl Caches {
                 .map(|(_, k)| k.bytes())
                 .sum::<usize>()
             + inner.texts.values().map(|e| e.hits.bytes()).sum::<usize>()
+            + inner.values.bytes()
     }
 
     /// Bytes held by join columns, for status pages and tests.

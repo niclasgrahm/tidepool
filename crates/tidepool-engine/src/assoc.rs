@@ -191,7 +191,7 @@ impl<'a> Associations<'a> {
         for (field, set) in self.restrictions(edge.many, Some(edge.id), visible)? {
             add(&mut selection, field, &set);
         }
-        let values = crate::raw_values(self.snapshot, &edge.fk, &selection, self.caches)?;
+        let values = crate::values::raw(self.snapshot, &edge.fk, &selection, self.caches)?;
         // a NULL foreign key relates to nothing
         let set = Arc::new(ValueSet::new(
             values.into_iter().map(|(v, _)| v).filter(|v| !v.is_null()),

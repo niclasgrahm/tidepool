@@ -933,6 +933,69 @@ async fn a_measured_list_measures_its_null_value_too() {
 }
 
 #[tokio::test]
+async fn a_window_into_a_list_counts_every_match_and_shows_its_part() {
+    let model = retail_with(
+        "dashboards/sales.yaml",
+        "  - field: products.category\n",
+        "  - field: products.category\n  - field: customers.name\n    measure: revenue\n",
+    );
+    let (state, url) = server_for(state(model, tidepool_server::Tokens::default(), None)).await;
+    post(
+        &state,
+        "/v1/tables/customers/rows?wait=visible",
+        &json!([
+            {"customer_id": "c1", "name": "Ann", "region": "north"},
+            {"customer_id": "c2", "name": "Bo", "region": "south"},
+            {"customer_id": "c3", "name": "Hanna", "region": "south"},
+            {"customer_id": "c4", "name": "Dan", "region": "south"},
+        ]),
+    )
+    .await;
+    let mut socket = connect(&url).await;
+    say(
+        &mut socket,
+        json!({"type": "open_dashboard", "id": "sales"}),
+    )
+    .await;
+    next(&mut socket, "frame").await;
+    say(
+        &mut socket,
+        json!({"type": "select", "field": "customers.region", "values": ["south"], "mode": "replace"}),
+    )
+    .await;
+    next(&mut socket, "frame").await;
+    let names = |frame: &Value| {
+        frame["filters"]
+            .as_array()
+            .and_then(|f| f.iter().find(|f| f["field"] == "customers.name"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    // (offset, limit, search) → total, and the values shown
+    let ann = json!({"value": "Ann", "state": "excluded", "rows": 0, "measure": null});
+    let bo = json!({"value": "Bo", "state": "possible", "rows": 1, "measure": "5.00"});
+    let dan = json!({"value": "Dan", "state": "possible", "rows": 1, "measure": null});
+    let hanna = json!({"value": "Hanna", "state": "possible", "rows": 1, "measure": null});
+    for (offset, limit, search, total, shown) in [
+        (0, 1, None, 4, json!([ann])),
+        (1, 2, None, 4, json!([bo, dan])),
+        (0, 2, Some("AN"), 3, json!([ann, dan])),
+        (2, 2, Some("an"), 3, json!([hanna])),
+        (9, 2, None, 4, json!([])),
+    ] {
+        say(
+            &mut socket,
+            json!({"type": "filter_window", "field": "customers.name",
+                   "offset": offset, "limit": limit, "search": search}),
+        )
+        .await;
+        let list = names(&next(&mut socket, "frame").await);
+        assert_eq!(list["total"], total, "{offset} {limit} {search:?}: {list}");
+        assert_eq!(list["values"], shown, "{offset} {limit} {search:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_filter_visual_is_a_list_and_a_table_without_metrics_shows_what_there_is() {
     let model = retail_with(
         "dashboards/sales.yaml",

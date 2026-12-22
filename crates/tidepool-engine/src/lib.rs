@@ -12,11 +12,13 @@ mod derived;
 mod exec;
 mod fast;
 pub mod hierarchy;
+mod lru;
 mod plan;
 pub mod query;
 mod rows;
 mod stats;
 mod text;
+mod values;
 mod window;
 
 use std::sync::Arc;
@@ -34,6 +36,7 @@ pub use rows::{MAX_ROWS, RowsQuery, rows, rows_general};
 /// [`relevant`] for a `rows` query.
 pub use rows::relevant as rows_relevant;
 pub use text::Needle;
+pub use values::Values;
 
 /// Answer `query` from `snapshot`.
 ///
@@ -130,8 +133,9 @@ impl Engine {
     }
 
     /// How many rows of `field`'s table have each value of `field`, under
-    /// `selection`, kept up to date like any answer: a filter list's
-    /// possible values.
+    /// `selection`, sorted by [`Scalar::sort_cmp`]: a filter list's possible
+    /// values. Kept while the tables they are computed from are unchanged,
+    /// and brought up to date like any answer when they do change.
     ///
     /// # Errors
     /// The field doesn't exist.
@@ -140,8 +144,8 @@ impl Engine {
         snapshot: &Snapshot,
         field: &FieldRef,
         selection: &Selection,
-    ) -> Result<Vec<(Scalar, i64)>, QueryError> {
-        values_with(snapshot, field, selection, Some(&self.caches))
+    ) -> Result<Arc<Values>, QueryError> {
+        values::cached(snapshot, field, selection, &self.caches)
     }
 
     /// The tree of a hierarchy field (plan §5.6), kept while its table is
@@ -181,40 +185,8 @@ pub fn values(
     snapshot: &Snapshot,
     field: &FieldRef,
     selection: &Selection,
-) -> Result<Vec<(Scalar, i64)>, QueryError> {
-    values_with(snapshot, field, selection, None)
-}
-
-fn values_with(
-    snapshot: &Snapshot,
-    field: &FieldRef,
-    selection: &Selection,
-    caches: Option<&cache::Caches>,
-) -> Result<Vec<(Scalar, i64)>, QueryError> {
-    let selection = hierarchy::resolve(snapshot, caches, selection)?;
-    let selection = assoc::Associations::new(snapshot, caches).expand(field.table, &selection)?;
-    raw_values(snapshot, field, &selection, caches)
-}
-
-/// [`values_with`] for a selection as given: one-directional, nothing
-/// added for selections flowing both ways.
-pub(crate) fn raw_values(
-    snapshot: &Snapshot,
-    field: &FieldRef,
-    selection: &Selection,
-    caches: Option<&cache::Caches>,
-) -> Result<Vec<(Scalar, i64)>, QueryError> {
-    let plan = plan::values(&snapshot.model, field, selection)?;
-    let mut rows: Vec<(Scalar, i64)> =
-        exec::execute(&snapshot.model, snapshot, &plan, true, caches)
-            .into_iter()
-            .filter_map(|(mut dims, metrics)| match (dims.pop(), metrics.first()) {
-                (Some(value), Some(Scalar::Int(n))) if *n > 0 => Some((value, *n)),
-                _ => None,
-            })
-            .collect();
-    rows.sort_by(|a, b| a.0.sort_cmp(&b.0));
-    Ok(rows)
+) -> Result<Values, QueryError> {
+    values::compute(snapshot, field, selection, None)
 }
 
 /// The part of `query`'s selection that can change its answer.

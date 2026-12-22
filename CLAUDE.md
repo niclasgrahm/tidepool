@@ -316,7 +316,8 @@ change to `auth`, `listen` or `agents` is class `security`
   to it, so nothing is invalidated by hand: a changed table simply doesn't
   match. Relationship maps per path, join columns (related codes
   materialized per anchor segment, in morsel chunks filled by the first scan
-  that reads them), and answers per epoch. A new cache must key the same
+  that reads them), a field's values per selection (`values.rs`, what
+  filter lists show), and answers per epoch. A new cache must key the same
   way, and get a planted-bug check against the oracle's history replay.
 
 - **Skipping** (`Prepared::skips`): a condition on one of the anchor's own
