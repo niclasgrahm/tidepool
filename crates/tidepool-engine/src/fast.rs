@@ -89,6 +89,9 @@ struct Read<'s> {
     /// A time read moved by a `time_offset` (dates as days, timestamps as
     /// microseconds), applied as values are loaded.
     shift: Option<Shift>,
+    /// Codes `column`'s dictionary has when it's a foreign key followed,
+    /// NULL included.
+    keys: usize,
 }
 
 impl Read<'_> {
@@ -401,13 +404,36 @@ pub(crate) fn prepare<'s>(
                             .map(|hop| snapshot.tables.get(&hop.to))
                             .collect::<Option<Vec<_>>>()?;
                         let hops = access.path.iter().map(|h| h.fk_column).collect();
-                        caches.map(&tables, hops, target_column, &variant, build)?
+                        // one hop, and the values as stored: what a map of
+                        // the table as it was says of rows that are still
+                        // there needn't be read again
+                        let grow = |old: &Map, seen: &Seen| {
+                            if access.path.len() != 1 || derived.as_ref().is_some_and(|d| d.fixed) {
+                                return None;
+                            }
+                            let key = key_column(model, target_table)?;
+                            old.grown(seen, target, key, target_column, derived.as_deref())
+                        };
+                        caches.map(
+                            &snapshot.model,
+                            &tables,
+                            hops,
+                            target_column,
+                            &variant,
+                            grow,
+                            build,
+                        )?
                     }
                     None => Arc::new(build()?),
                 };
                 (first.fk_column, Some(map))
             }
         };
+        let keys = snapshot
+            .table(plan.table)
+            .and_then(|t| t.layouts.get(column)?.dict)
+            .and_then(|d| snapshot.dicts.get(&d))
+            .map_or(1, |d| d.len() as usize + 1);
         // related codes are worth materializing per anchor row
         let joined = match (caches, &gathered) {
             (Some(caches), Some(map)) if map.is_codes() => {
@@ -441,6 +467,7 @@ pub(crate) fn prepare<'s>(
             layout,
             dict,
             shift: access.shift.map(|s| s.by),
+            keys,
         });
     }
 
@@ -757,6 +784,95 @@ pub(crate) struct Map {
     missing: u32,
 }
 
+/// The rows of a table a map was built from: enough to tell which have come
+/// and gone since (row ids never change).
+pub(crate) struct Seen {
+    high: u64,
+    /// Each segment's delete bitmap, by its first row id.
+    deletes: Vec<(u64, u32, Arc<RoaringBitmap>)>,
+}
+
+/// What changed in a table since it was [`Seen`]: by segment, the rows
+/// deleted, and the first row that is new.
+struct Changes {
+    deleted: Vec<(usize, Vec<u32>)>,
+    added: Vec<(usize, usize)>,
+}
+
+impl Seen {
+    pub(crate) fn new(table: &TableSnapshot) -> Self {
+        Self {
+            high: end(table),
+            deletes: table
+                .segments
+                .iter()
+                .map(|v| (v.data.start, v.data.rows, Arc::clone(&v.deletes)))
+                .collect(),
+        }
+    }
+
+    /// `None` when rows that were there are gone without a trace (a segment
+    /// dropped), or more than a quarter of the table changed.
+    fn changes(&self, now: &TableSnapshot) -> Option<Changes> {
+        let mut changes = Changes {
+            deleted: Vec::new(),
+            added: Vec::new(),
+        };
+        let mut work = 0u64;
+        // rows of `now` that were seen: all of them must still be there
+        let mut covered = 0u64;
+        for (s, view) in now.segments.iter().enumerate() {
+            let (start, rows) = (view.data.start, u64::from(view.data.rows));
+            let from = self.high.saturating_sub(start).min(rows);
+            covered += from;
+            if from < rows {
+                work += rows - from;
+                changes.added.push((s, usize::try_from(from).ok()?));
+            }
+            if from == 0 || view.deletes.is_empty() {
+                continue;
+            }
+            // the bitmaps its rows had, one or (sealed since) several
+            let mut gone = (*view.deletes).clone();
+            gone.remove_range(u32::try_from(from).unwrap_or(u32::MAX)..);
+            let first = self
+                .deletes
+                .partition_point(|(at, n, _)| at + u64::from(*n) <= start);
+            for (at, _, before) in &self.deletes[first..] {
+                if *at >= start + rows {
+                    break;
+                }
+                if *at == start {
+                    gone -= &**before;
+                } else {
+                    for row in before.iter() {
+                        let id = at + u64::from(row);
+                        if let Ok(row) = u32::try_from(id.saturating_sub(start)) {
+                            gone.remove(row);
+                        }
+                    }
+                }
+            }
+            if !gone.is_empty() {
+                work += gone.len();
+                changes.deleted.push((s, gone.into_iter().collect()));
+            }
+        }
+        let was: u64 = self.deletes.iter().map(|(_, n, _)| u64::from(*n)).sum();
+        (covered == was && work <= was / 4 + 16).then_some(changes)
+    }
+}
+
+/// The row id after a table's last.
+fn end(table: &TableSnapshot) -> u64 {
+    table
+        .segments
+        .iter()
+        .map(|v| v.data.start + u64::from(v.data.rows))
+        .max()
+        .unwrap_or(0)
+}
+
 enum MapData {
     Codes8(Vec<u8>),
     Codes16(Vec<u16>),
@@ -802,6 +918,143 @@ impl Map {
             }
             MapData::Values(_) => Narrow::U32(Box::new([])),
         }
+    }
+
+    /// Whether this map and `old` give the same value for the first `keys`
+    /// codes.
+    fn agrees(&self, old: &Self, keys: usize) -> bool {
+        fn same<T: Copy + PartialEq>(a: &[T], b: &[T], keys: usize, missing: (T, T)) -> bool {
+            let both = keys.min(a.len()).min(b.len());
+            // past the end of one, or of both
+            a[..both] == b[..both]
+                && (both..keys.min(a.len().max(b.len()))).all(|c| {
+                    a.get(c).copied().unwrap_or(missing.0) == b.get(c).copied().unwrap_or(missing.1)
+                })
+        }
+        if std::ptr::eq(self, old) {
+            return true;
+        }
+        if self.missing != old.missing {
+            return false;
+        }
+        match (&self.data, &old.data) {
+            (MapData::Codes8(a), MapData::Codes8(b)) => {
+                let missing = u8::try_from(self.missing).unwrap_or(0);
+                same(a, b, keys, (missing, missing))
+            }
+            (MapData::Codes16(a), MapData::Codes16(b)) => {
+                let missing = u16::try_from(self.missing).unwrap_or(0);
+                same(a, b, keys, (missing, missing))
+            }
+            (MapData::Values(Values::Ints(a, n)), MapData::Values(Values::Ints(b, m))) => {
+                // a NULL's placeholder is always 0
+                same(a, b, keys, (0, 0)) && same(n, m, keys, (true, true))
+            }
+            (MapData::Values(Values::Floats(a, n)), MapData::Values(Values::Floats(b, m))) => {
+                same(a, b, keys, (0.0, 0.0)) && same(n, m, keys, (true, true))
+            }
+            // codes, perhaps wider than they were
+            _ => {
+                self.is_codes()
+                    && old.is_codes()
+                    && (0..keys.min(self.len().max(old.len()))).all(|c| self.code(c) == old.code(c))
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.data {
+            MapData::Codes8(m) => m.len(),
+            MapData::Codes16(m) => m.len(),
+            MapData::Values(Values::Codes(m)) => m.len(),
+            MapData::Values(Values::Ints(m, _)) => m.len(),
+            MapData::Values(Values::Floats(m, _)) => m.len(),
+        }
+    }
+
+    /// This map, of `column` by `key` over the rows of `seen`, brought up to
+    /// date with `now`: only the rows deleted and appended since are read.
+    /// `None` when that isn't all that changed, or it isn't worth it.
+    fn grown(
+        &self,
+        seen: &Seen,
+        now: &TableSnapshot,
+        key: usize,
+        column: usize,
+        derived: Option<&DerivedDict>,
+    ) -> Option<Self> {
+        let changes = seen.changes(now)?;
+        let to = |code: u32| match derived {
+            Some(d) => d.map.get(code as usize).copied().unwrap_or(0),
+            None => code,
+        };
+        // a missing row's code can't have changed, or every key would have
+        if self.is_codes() && self.missing != to(0) {
+            return None;
+        }
+        let mut values = match &self.data {
+            MapData::Codes8(m) => Values::Codes(m.iter().map(|c| u32::from(*c)).collect()),
+            MapData::Codes16(m) => Values::Codes(m.iter().map(|c| u32::from(*c)).collect()),
+            MapData::Values(Values::Codes(m)) => Values::Codes(m.clone()),
+            MapData::Values(Values::Ints(v, n)) => Values::Ints(v.clone(), n.clone()),
+            MapData::Values(Values::Floats(v, n)) => Values::Floats(v.clone(), n.clone()),
+        };
+        let kind = match &values {
+            Values::Codes(_) => Kind::Codes,
+            Values::Ints(..) => Kind::Ints,
+            Values::Floats(..) => Kind::Floats,
+        };
+        let code_of = |view: &SegmentView, row: usize| match view.data.columns[key].get(row) {
+            tidepool_store::column::Raw::Code(code) => Some(code as usize),
+            _ => None,
+        };
+        // first the rows that went, then the ones that came: an upsert is
+        // both, for one key
+        for (segment, rows) in &changes.deleted {
+            let view = &now.segments[*segment];
+            for row in rows {
+                let code = code_of(view, *row as usize)?;
+                match &mut values {
+                    Values::Codes(v) => *v.get_mut(code)? = self.missing,
+                    Values::Ints(v, n) => {
+                        *v.get_mut(code)? = 0;
+                        *n.get_mut(code)? = true;
+                    }
+                    Values::Floats(v, n) => {
+                        *v.get_mut(code)? = 0.0;
+                        *n.get_mut(code)? = true;
+                    }
+                }
+            }
+        }
+        for (segment, from) in &changes.added {
+            let view = &now.segments[*segment];
+            let rows = *from..view.data.rows as usize;
+            let read = decode(&view.data.columns[column], kind, rows.clone());
+            for (i, row) in rows.enumerate() {
+                if view.deletes.contains(u32::try_from(row).ok()?) {
+                    continue;
+                }
+                let code = code_of(view, row)?;
+                match &mut values {
+                    Values::Codes(v) if v.len() <= code => v.resize(code + 1, self.missing),
+                    Values::Ints(v, n) if v.len() <= code => {
+                        v.resize(code + 1, 0);
+                        n.resize(code + 1, true);
+                    }
+                    Values::Floats(v, n) if v.len() <= code => {
+                        v.resize(code + 1, 0.0);
+                        n.resize(code + 1, true);
+                    }
+                    _ => {}
+                }
+                match (&mut values, &read) {
+                    (Values::Codes(v), Values::Codes(c)) => v[code] = to(c[i]),
+                    (values, read) => values.set(code, read, i),
+                }
+            }
+        }
+        Some(Self::narrow(values, self.missing))
     }
 
     /// `values` by key, `missing` for keys past the end.
@@ -864,6 +1117,14 @@ fn through_into(column: &ColumnData, map: &Values, rows: Range<usize>, out: &mut
     }
 }
 
+/// The primary-key column of `table`, by position.
+fn key_column(model: &Model, table: TableId) -> Option<usize> {
+    let spec = model.table(table)?;
+    spec.primary_key
+        .first()
+        .and_then(|id| spec.columns.iter().position(|c| c.id == *id))
+}
+
 /// `column` of `table`'s live rows (followed through `inner` when it is a
 /// foreign key), indexed by the row's primary-key code. Missing keys are
 /// NULL.
@@ -875,12 +1136,8 @@ fn scatter(
     kind: Kind,
     inner: Option<&Values>,
 ) -> Option<Values> {
-    let spec = model.table(table)?;
     let stored = snapshot.table(table)?;
-    let key = spec
-        .primary_key
-        .first()
-        .and_then(|id| spec.columns.iter().position(|c| c.id == *id))?;
+    let key = key_column(model, table)?;
     let keys = stored
         .layouts
         .get(key)?
@@ -1098,8 +1355,7 @@ pub(crate) struct Incremental {
     dense: Option<Vec<usize>>,
     partial: Partial,
     shared: Vec<Option<Bitset>>,
-    maps: Vec<Option<Arc<Map>>>,
-    derived: Vec<Option<Arc<DerivedDict>>>,
+    inputs: Inputs,
 }
 
 impl Incremental {
@@ -1895,7 +2151,14 @@ fn whole<const U: i64>(values: &[i64], sel: &[u32], out: &mut Vec<i64>) {
 }
 
 /// What a plan reads related and derived values through, per read.
-pub(crate) type Inputs = (Vec<Option<Arc<Map>>>, Vec<Option<Arc<DerivedDict>>>);
+#[derive(Clone, Default)]
+pub(crate) struct Inputs {
+    maps: Vec<Option<Arc<Map>>>,
+    derived: Vec<Option<Arc<DerivedDict>>>,
+    /// Codes the foreign key of each map had, NULL included: no row read
+    /// so far holds a later one.
+    keys: Vec<usize>,
+}
 
 /// Reusable buffers of one scanning task.
 #[derive(Default)]
@@ -2604,28 +2867,33 @@ impl Prepared<'_> {
     /// What this plan reads related and derived values through: kept with
     /// an answer, to tell whether it still applies ([`Self::same_reads`]).
     pub(crate) fn inputs(&self) -> Inputs {
-        (
-            self.reads.iter().map(|r| r.gathered.clone()).collect(),
-            self.reads.iter().map(|r| r.derived.clone()).collect(),
-        )
+        Inputs {
+            maps: self.reads.iter().map(|r| r.gathered.clone()).collect(),
+            derived: self.reads.iter().map(|r| r.derived.clone()).collect(),
+            keys: self.reads.iter().map(|r| r.keys).collect(),
+        }
     }
 
-    /// Whether an answer built through `maps` and `derived` reads the same
-    /// values as this plan does: the same relationship maps, and derived
-    /// dictionaries that only grew.
-    pub(crate) fn same_reads(
-        &self,
-        maps: &[Option<Arc<Map>>],
-        derived: &[Option<Arc<DerivedDict>>],
-    ) -> bool {
+    /// Whether an answer built through `old` reads the same values as this
+    /// plan does for every row it counted: relationship maps that say the
+    /// same about every key there was then (a new customer has no orders
+    /// yet), and derived dictionaries that only grew.
+    pub(crate) fn same_reads(&self, old: &Inputs) -> bool {
+        let Inputs {
+            maps,
+            derived,
+            keys,
+        } = old;
         let same_maps = maps.len() == self.reads.len()
+            && keys.len() == self.reads.len()
             && self
                 .reads
                 .iter()
                 .zip(maps)
-                .all(|(read, old)| match (&read.gathered, old) {
+                .zip(keys)
+                .all(|((read, old), keys)| match (&read.gathered, old) {
                     (None, None) => true,
-                    (Some(map), Some(old)) => Arc::ptr_eq(map, old),
+                    (Some(map), Some(old)) => map.agrees(old, *keys),
                     _ => false,
                 });
         let same_derived = derived.len() == self.reads.len()
@@ -2636,7 +2904,10 @@ impl Prepared<'_> {
                 .all(|(read, old)| match (&read.derived, old) {
                     (None, None) => true,
                     (Some(now), Some(old)) => {
-                        now.map.len() >= old.map.len() && now.map[..old.map.len()] == old.map[..]
+                        Arc::ptr_eq(now, old)
+                            || now.map.len() >= old.map.len()
+                                && now.map[..old.map.len()] == old.map[..]
+                                && (!now.fixed || now.values.starts_with(&old.values))
                     }
                     _ => false,
                 });
@@ -2657,7 +2928,7 @@ impl Prepared<'_> {
     /// the same relationship maps, derived dictionaries that only grew, and
     /// group and bitset layouts that still have room for every code.
     fn compatible(&self, state: &Incremental, table: &TableSnapshot) -> bool {
-        let reads = self.same_reads(&state.maps, &state.derived);
+        let reads = self.same_reads(&state.inputs);
         let dense = match (&self.dense, &state.dense) {
             (None, None) => true,
             (Some(now), Some(old)) => {
@@ -2677,18 +2948,8 @@ impl Prepared<'_> {
                     .is_some_and(|a| old.space >= code_space(&self.reads[a])),
             }
         });
-        let rows: u64 = table
-            .segments
-            .iter()
-            .map(|s| s.data.start + u64::from(s.data.rows))
-            .max()
-            .unwrap_or(0);
-        reads
-            && dense
-            && bitsets
-            && rows >= state.high
-            && state.maps.len() == self.reads.len()
-            && state.shared.len() == self.aggs.len()
+        let rows = end(table);
+        reads && dense && bitsets && rows >= state.high && state.shared.len() == self.aggs.len()
     }
 
     /// The dimensions a distinct count over read `arg` determines (see
@@ -2842,6 +3103,23 @@ impl Prepared<'_> {
         }
         let mut state = if let Some(st) = state {
             self.dense.clone_from(&st.dense);
+            let mut st = st;
+            // rows from here on may hold keys only the newer maps know
+            let inputs = self.inputs();
+            let moved = inputs.maps.iter().zip(&st.inputs.maps).any(|(now, old)| {
+                !matches!((now, old), (Some(now), Some(old)) if Arc::ptr_eq(now, old))
+                    && now.is_some()
+            });
+            for (bits, agg) in st.shared.iter_mut().zip(&self.aggs) {
+                if moved
+                    && let (Some(bits), Some(arg)) = (bits, agg.arg)
+                    && let Some(folded) = &mut bits.folded
+                    && let Some(now) = self.folded(arg)
+                {
+                    folded.determined = now.determined;
+                }
+            }
+            st.inputs = inputs;
             st
         } else {
             {
@@ -2863,8 +3141,7 @@ impl Prepared<'_> {
                     dense: self.dense.clone(),
                     partial: self.empty(),
                     shared: self.bitsets(keeping),
-                    maps: self.reads.iter().map(|r| r.gathered.clone()).collect(),
-                    derived: self.reads.iter().map(|r| r.derived.clone()).collect(),
+                    inputs: self.inputs(),
                 }
             }
         };
@@ -3327,6 +3604,161 @@ metrics:
             let answer = prepared.run(table, snapshot.epoch, None);
             assert_eq!(answer[0].1[0], expected, "{expression}");
         }
+    }
+
+    const SHOP: [(&str, &str); 3] = [
+        (
+            "tables/orders.yaml",
+            "name: orders
+mode: append
+columns:
+  customer: { type: string }
+  amount: { type: int64 }
+",
+        ),
+        (
+            "tables/customers.yaml",
+            "name: customers
+mode: upsert
+primary_key: [id]
+columns:
+  id: { type: string }
+  region: { type: string, nullable: true }
+  age: { type: int64, nullable: true, encoding: plain }
+",
+        ),
+        (
+            "model.ossie.yaml",
+            r#"version: "0.2.0"
+name: shop
+datasets:
+  - name: orders
+    source: orders
+  - name: customers
+    source: customers
+    primary_key: [id]
+relationships:
+  - name: orders_customer
+    from: orders
+    to: customers
+    from_columns: [customer]
+    to_columns: [id]
+metrics:
+  - name: amount
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "SUM(orders.amount)" }] }
+  - name: buyers
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "COUNT(DISTINCT orders.customer)" }] }
+  - name: ages
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "SUM(customers.age * orders.amount)" }] }
+"#,
+        ),
+    ];
+
+    /// Write JSON rows and publish.
+    fn write(store: &mut Store, model: &Model, table: &str, rows: &str) -> Snapshot {
+        let Some(spec) = model.table_named(table) else {
+            panic!("no table {table}");
+        };
+        match json_array(spec, Shape::Rows, rows.as_bytes()) {
+            Ok(batch) => store.apply(spec.id, Op::Write, &batch),
+            Err(rejected) => panic!("{rejected:?}"),
+        };
+        store
+            .publish()
+            .unwrap_or_else(|| panic!("expected an epoch"))
+    }
+
+    /// A new customer has no orders yet, so answers over orders are kept;
+    /// one that moves, or shows up after its orders, changes them.
+    #[test]
+    fn a_new_customer_keeps_the_answer() {
+        let files = SHOP.map(|(p, t)| (p.to_string(), t.to_string())).to_vec();
+        let (set, problems) = ConfigSet::from_files(files);
+        assert!(problems.is_empty(), "{problems:?}");
+        let model = match compile(&set, &Catalog::default()) {
+            (Some(compiled), _) => Arc::new(compiled.model),
+            (None, d) => panic!("the shop should compile: {d:?}"),
+        };
+        let Some(customers) = model.table_named("customers") else {
+            panic!("no customers");
+        };
+        let query = crate::Query {
+            metrics: model.metrics.iter().map(|m| m.id).collect(),
+            dimensions: vec![crate::Dim {
+                field: tidepool_model::ir::FieldRef {
+                    table: customers.id,
+                    field: "region".to_string(),
+                },
+                grain: None,
+                level: None,
+            }],
+            ..crate::Query::default()
+        };
+        let mut store = Store::with_seal_rows(Arc::clone(&model), 4);
+        let caches = Caches::new(1 << 20);
+        let mut kept: Option<Incremental> = None;
+        // whether the answer kept from the last step could be brought up to
+        // date, having checked it against one made from nothing
+        let mut step = |table: &str, rows: &str| {
+            let snapshot = write(&mut store, &model, table, rows);
+            let plan = match crate::plan::plan(&model, &query, &|_, s| Ok(s.clone())) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{e}"),
+            };
+            let run = |caches: Option<&Caches>, kept: Option<&mut Option<Incremental>>| {
+                let Some(mut prepared) = prepare(&model, &snapshot, &plan.anchors[0], caches)
+                else {
+                    panic!("the fast path should take it");
+                };
+                let Some(orders) = snapshot.table(plan.anchors[0].table) else {
+                    panic!("no orders");
+                };
+                let fits = kept
+                    .as_ref()
+                    .and_then(|k| k.as_ref())
+                    .is_some_and(|k| prepared.compatible(k, orders));
+                let mut answer = prepared.run(orders, snapshot.epoch, kept);
+                answer.sort_by(|a, b| a.0[0].sort_cmp(&b.0[0]));
+                (fits, answer)
+            };
+            let (fits, answer) = run(Some(&caches), Some(&mut kept));
+            assert_eq!(answer, run(None, None).1, "after {rows}");
+            fits
+        };
+        step(
+            "customers",
+            r#"[{"id": "a", "region": "north", "age": 30}, {"id": "b", "region": "south", "age": 40},
+                {"id": "c", "region": "north", "age": null}, {"id": "d", "region": null, "age": 50},
+                {"id": "e", "region": "east", "age": 60}]"#,
+        );
+        step(
+            "orders",
+            r#"[{"customer": "a", "amount": 1}, {"customer": "b", "amount": 2}, {"customer": "z", "amount": 4}]"#,
+        );
+        assert!(step(
+            "customers",
+            r#"[{"id": "f", "region": "south", "age": 5}]"#
+        ));
+        assert!(step(
+            "orders",
+            r#"[{"customer": "f", "amount": 8}, {"customer": "a", "amount": 16}]"#
+        ));
+        // `a` moves: its orders do too
+        assert!(!step(
+            "customers",
+            r#"[{"id": "a", "region": "south", "age": 30}]"#
+        ));
+        // `z` had an order before it was there
+        assert!(!step(
+            "customers",
+            r#"[{"id": "z", "region": "west", "age": 1}]"#
+        ));
+        // the same row again, and a customer no order has, in a new region
+        assert!(step(
+            "customers",
+            r#"[{"id": "g", "region": "far north", "age": 2}]"#
+        ));
+        assert!(step("orders", r#"[{"customer": "g", "amount": 32}]"#));
     }
 
     #[test]
