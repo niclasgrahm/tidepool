@@ -17,8 +17,12 @@
 //! - **text searches** on plain string columns run over the segment's byte
 //!   arena a morsel at a time (`crate::text`), their hits cached per segment.
 //!
+//! - **computed arguments** (`SUM(quantity * amount)`) are arithmetic over
+//!   whole morsels (`crate::compute`).
+//!
 //! [`prepare`] decides whether a plan qualifies; anything it can't do (derived
-//! fields, computed arguments, `SUM(DISTINCT …)`, plain-string columns read
+//! fields over several columns, arguments other than arithmetic,
+//! `SUM(DISTINCT …)`, plain-string columns read
 //! for anything but a search) falls back to the general path. The oracle runs with the fast path both on and
 //! off, so both stay checked against DuckDB.
 
@@ -43,6 +47,7 @@ use tidepool_store::store::{ColumnLayout, SegmentView, Snapshot, TableSnapshot};
 use tidepool_store::value::{Storage, Value};
 
 use crate::cache::{Caches, JoinColumn, Narrow, TextHits, Zone, Zones};
+use crate::compute::{Column, Compute, Leaf};
 use crate::derived::DerivedDict;
 use crate::exec::scalar;
 use crate::plan::{AnchorPlan, Target};
@@ -185,7 +190,12 @@ fn bounds_of(values: &[i64], nulls: &[bool]) -> Zone {
 struct Agg {
     func: AggFunc,
     distinct: bool,
+    /// The read it aggregates; `None` for `COUNT(*)` and computed arguments.
     arg: Option<usize>,
+    /// Arithmetic over reads, computed for the rows that count.
+    computed: Option<Compute>,
+    /// The read `ARG_MAX`/`ARG_MIN` choose a row by.
+    by: Option<usize>,
     /// FILTER over one dictionary-coded read: (read, pass by final code).
     filter: Option<(usize, Vec<bool>)>,
     ty: Type,
@@ -270,6 +280,27 @@ fn code_space(read: &Read) -> usize {
     match &read.derived {
         Some(derived) => derived.values.len(),
         None => read.dict.map_or(1, |d| d.len() as usize + 1),
+    }
+}
+
+/// Most codes `ARG_MAX`/`ARG_MIN` sort to compare by; past it, comparing
+/// the values themselves (the general path) is no slower.
+const RANKED: usize = 1 << 20;
+
+/// What a read gives a computed argument, if it's a number.
+fn leaf(read: &Read) -> Option<Leaf> {
+    match read.kind {
+        Kind::Ints => match read.layout.column_type {
+            ColumnType::Int32 | ColumnType::Int64 => Some(Leaf::Stored(Type::Int)),
+            ColumnType::Decimal { scale, .. } => Some(Leaf::Stored(Type::Decimal(scale))),
+            _ => None,
+        },
+        Kind::Floats => Some(Leaf::Stored(Type::Float)),
+        Kind::Codes => matches!(read.ty, Type::Int | Type::Float | Type::Decimal(_)).then(|| {
+            let codes = (0..code_space(read)).map(|c| u32::try_from(c).unwrap_or(0));
+            Leaf::Coded(read.ty, codes.map(|c| read.code_value(c)).collect())
+        }),
+        Kind::Text => None,
     }
 }
 
@@ -507,7 +538,12 @@ pub(crate) fn prepare<'s>(
             return None;
         }
         let call = &agg.call;
-        let arg = match &call.arg {
+        let (arg, computed) = match &call.arg {
+            None => (None, None),
+            Some(Expr::Column { slot, .. }) => (Some(*slot as usize), None),
+            Some(expr) => (None, Some(Compute::new(expr, &|read| leaf(&reads[read]))?)),
+        };
+        let by = match &call.by {
             None => None,
             Some(Expr::Column { slot, .. }) => Some(*slot as usize),
             Some(_) => return None,
@@ -518,6 +554,24 @@ pub(crate) fn prepare<'s>(
             return None;
         }
         let ok = match (call.func, call.distinct, arg_kind) {
+            _ if computed.is_some() => computed.as_ref().is_some_and(|c| {
+                !call.distinct
+                    && match call.func {
+                        AggFunc::Count | AggFunc::Avg => true,
+                        AggFunc::Sum => call.ty == c.ty,
+                        _ => false,
+                    }
+            }),
+            (AggFunc::ArgMax | AggFunc::ArgMin, false, Some(_)) => {
+                [arg, by].into_iter().all(|read| {
+                    read.map(|r| &reads[r]).is_some_and(|r| match r.kind {
+                        Kind::Text => false,
+                        // compared by rank, which takes sorting the dictionary
+                        Kind::Codes => code_space(r) <= RANKED,
+                        Kind::Ints | Kind::Floats => true,
+                    })
+                })
+            }
             (AggFunc::CountStar, _, _) => true,
             (AggFunc::Count, _, Some(_)) => true,
             (AggFunc::Sum, false, Some(Kind::Ints)) => {
@@ -581,6 +635,8 @@ pub(crate) fn prepare<'s>(
             func: call.func,
             distinct: call.distinct,
             arg,
+            computed,
+            by,
             filter,
             ty: call.ty,
             fraction: call.fraction,
@@ -1099,11 +1155,25 @@ enum State {
     Quantile(Vec<crate::stats::Counted>),
     /// Standard deviations and variances, of raw values.
     Moments(Vec<crate::stats::Moments>),
+    /// `ARG_MAX` (`true`) and `ARG_MIN`: the best row's (by, value).
+    Arg(bool, Vec<Option<(Cell, Cell)>>),
+}
+
+/// Value ranks by code, for one aggregate's dictionary-coded reads.
+#[derive(Default)]
+struct Ranks {
+    arg: Option<Vec<u32>>,
+    /// Those of what `ARG_MAX`/`ARG_MIN` choose by.
+    by: Option<Vec<u32>>,
 }
 
 impl State {
     fn new(agg: &Agg, reads: &[Read]) -> Self {
-        let kind = agg.arg.map(|a| reads[a].kind);
+        let kind = match &agg.computed {
+            Some(c) if c.ty == Type::Float => Some(Kind::Floats),
+            Some(_) => Some(Kind::Ints),
+            None => agg.arg.map(|a| reads[a].kind),
+        };
         match (agg.func, agg.distinct, kind) {
             (AggFunc::Count, true, Some(Kind::Codes)) => Self::DistinctCodes(Vec::new()),
             (AggFunc::Count, true, _) => Self::DistinctNumbers(Vec::new()),
@@ -1115,16 +1185,11 @@ impl State {
             (AggFunc::Min, ..) => Self::Min(Vec::new()),
             (AggFunc::Max, ..) => Self::Max(Vec::new()),
             (AggFunc::Median | AggFunc::Percentile, ..) => Self::Quantile(Vec::new()),
-            // ARG_MAX/ARG_MIN take the general path (`prepare` refuses them)
-            (
-                AggFunc::StddevSamp
-                | AggFunc::StddevPop
-                | AggFunc::VarSamp
-                | AggFunc::VarPop
-                | AggFunc::ArgMax
-                | AggFunc::ArgMin,
-                ..,
-            ) => Self::Moments(Vec::new()),
+            (AggFunc::ArgMax, ..) => Self::Arg(true, Vec::new()),
+            (AggFunc::ArgMin, ..) => Self::Arg(false, Vec::new()),
+            (AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop, ..) => {
+                Self::Moments(Vec::new())
+            }
         }
     }
 
@@ -1152,10 +1217,10 @@ impl State {
             Self::DistinctNumbers(v) => v.resize_with(groups, HashSet::new),
             Self::Quantile(v) => v.resize_with(groups, crate::stats::Counted::default),
             Self::Moments(v) => v.resize_with(groups, crate::stats::Moments::default),
+            Self::Arg(_, v) => v.resize(groups, None),
         }
     }
 
-    /// Feed the rows `sel` (in groups `groups`) of `values`.
     /// Feed the rows `sel` (in groups `groups`) of `values`, counted
     /// `weight` times: 1 to add rows, -1 to take deleted ones back out (only
     /// for subtractable aggregates, see [`Agg::subtractable`]).
@@ -1165,7 +1230,8 @@ impl State {
         sel: &[u32],
         groups: &[u32],
         values: Option<&Values>,
-        ranks: Option<&[u32]>,
+        by: Option<&Values>,
+        ranks: &Ranks,
         weight: i64,
     ) {
         let rows = sel
@@ -1221,12 +1287,18 @@ impl State {
             }
             (Self::Min(current), Some(values)) => {
                 for (r, g) in rows {
-                    keep(&mut current[g], values.cell(r), ranks, true);
+                    keep(&mut current[g], values.cell(r), ranks.arg.as_deref(), true);
                 }
             }
             (Self::Max(current), Some(values)) => {
                 for (r, g) in rows {
-                    keep(&mut current[g], values.cell(r), ranks, false);
+                    keep(&mut current[g], values.cell(r), ranks.arg.as_deref(), false);
+                }
+            }
+            (Self::Arg(max, best), Some(values)) => {
+                let Some(by) = by else { return };
+                for (r, g) in rows {
+                    keep_by(&mut best[g], (by.cell(r), values.cell(r)), ranks, *max);
                 }
             }
             (Self::DistinctCodes(sets), Some(Values::Codes(c))) => {
@@ -1294,8 +1366,39 @@ impl State {
         }
     }
 
+    /// [`Self::update`] with computed values, one per row of `groups`.
+    fn update_computed(&mut self, groups: &[u32], values: &Column, weight: i64) {
+        let groups = groups.iter().map(|g| *g as usize);
+        match (self, values) {
+            (Self::Count(counts), Column::Exact(_, n) | Column::Floats(_, n)) => {
+                for (g, n) in groups.zip(n) {
+                    counts[g] += i64::from(!n) * weight;
+                }
+            }
+            (Self::SumInt(sums, any) | Self::AvgInt(sums, any), Column::Exact(v, n)) => {
+                for ((g, v), n) in groups.zip(v).zip(n) {
+                    if !n {
+                        sums[g] += v * i128::from(weight);
+                        any[g] += weight;
+                    }
+                }
+            }
+            (Self::SumFloat(sums, any) | Self::AvgFloat(sums, any), Column::Floats(v, n)) => {
+                #[allow(clippy::cast_precision_loss)]
+                let w = weight as f64;
+                for ((g, v), n) in groups.zip(v).zip(n) {
+                    if !n {
+                        sums[g] += v * w;
+                        any[g] += weight;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Fold group `from` of `other` into group `into`.
-    fn merge(&mut self, into: usize, other: &mut Self, from: usize, ranks: Option<&[u32]>) {
+    fn merge(&mut self, into: usize, other: &mut Self, from: usize, ranks: &Ranks) {
         match (self, other) {
             (Self::Count(a), Self::Count(b)) => a[into] += b[from],
             (Self::SumInt(s, a), Self::SumInt(t, b)) => {
@@ -1316,12 +1419,12 @@ impl State {
             }
             (Self::Min(a), Self::Min(b)) => {
                 if let Some(cell) = b[from] {
-                    keep(&mut a[into], cell, ranks, true);
+                    keep(&mut a[into], cell, ranks.arg.as_deref(), true);
                 }
             }
             (Self::Max(a), Self::Max(b)) => {
                 if let Some(cell) = b[from] {
-                    keep(&mut a[into], cell, ranks, false);
+                    keep(&mut a[into], cell, ranks.arg.as_deref(), false);
                 }
             }
             (Self::DistinctCodes(a), Self::DistinctCodes(b)) => {
@@ -1339,6 +1442,11 @@ impl State {
                 let taken = std::mem::take(&mut b[from]);
                 a[into].merge(taken);
             }
+            (Self::Arg(max, a), Self::Arg(_, b)) => {
+                if let Some(row) = b[from] {
+                    keep_by(&mut a[into], row, ranks, *max);
+                }
+            }
             _ => {}
         }
     }
@@ -1346,10 +1454,15 @@ impl State {
     #[allow(clippy::cast_precision_loss)]
     fn finish(&mut self, group: usize, agg: &Agg, reads: &[Read]) -> Scalar {
         let read = agg.arg.map(|a| &reads[a]);
-        let scale = read.map_or(0, |r| match r.layout.column_type {
-            ColumnType::Decimal { scale, .. } => scale,
+        let scale = match (
+            agg.computed.as_ref().map(|c| c.ty),
+            read.map(|r| r.layout.column_type),
+        ) {
+            (Some(Type::Decimal(scale)), _) | (None, Some(ColumnType::Decimal { scale, .. })) => {
+                scale
+            }
             _ => 0,
-        });
+        };
         match self {
             Self::Count(v) => Scalar::Int(v[group]),
             Self::SumInt(_, any) | Self::SumFloat(_, any) if any[group] == 0 => Scalar::Null,
@@ -1365,6 +1478,10 @@ impl State {
             Self::AvgFloat(s, c) => Scalar::Float(s[group] / c[group] as f64),
             Self::Min(v) | Self::Max(v) => match (v[group], read) {
                 (Some(cell), Some(read)) => cell_scalar(read, cell),
+                _ => Scalar::Null,
+            },
+            Self::Arg(_, v) => match (v[group], read) {
+                (Some((_, cell)), Some(read)) => cell_scalar(read, cell),
                 _ => Scalar::Null,
             },
             Self::DistinctCodes(v) => {
@@ -1408,6 +1525,34 @@ fn keep(current: &mut Option<Cell>, cell: Cell, ranks: Option<&[u32]>, min: bool
     };
     if replace {
         *current = Some(cell);
+    }
+}
+
+/// How two cells of one read compare, codes by their value's rank.
+fn order(a: Cell, b: Cell, ranks: Option<&[u32]>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Cell::Int(x), Cell::Int(y)) => x.cmp(&y),
+        (Cell::Float(x), Cell::Float(y)) => x.partial_cmp(&y).unwrap_or_else(|| x.total_cmp(&y)),
+        (Cell::Code(x), Cell::Code(y)) if x != y => ranks.map_or(std::cmp::Ordering::Equal, |r| {
+            r.get(x as usize).cmp(&r.get(y as usize))
+        }),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Keep the (by, value) that comes last (`max`) or first: by `by`, then by
+/// the value, so ties have one answer, as on the general path.
+fn keep_by(best: &mut Option<(Cell, Cell)>, row: (Cell, Cell), ranks: &Ranks, max: bool) {
+    if row.0 == Cell::Null || row.1 == Cell::Null {
+        return;
+    }
+    let better = best.is_none_or(|(by, value)| {
+        let order = order(row.0, by, ranks.by.as_deref())
+            .then_with(|| order(row.1, value, ranks.arg.as_deref()));
+        if max { order.is_gt() } else { order.is_lt() }
+    });
+    if better {
+        *best = Some(row);
     }
 }
 
@@ -2127,7 +2272,7 @@ impl Prepared<'_> {
         segment: usize,
         rows: Range<usize>,
         task: &Task,
-        ranks: &[Option<Vec<u32>>],
+        ranks: &[Ranks],
         shared: &[Option<Bitset>],
         scratch: &mut Scratch,
     ) {
@@ -2228,7 +2373,15 @@ impl Prepared<'_> {
                 (Some(bits), Some(Values::Codes(codes))) => {
                     bits.insert(rows, groups, codes, &mut scratch.pending[a]);
                 }
-                _ => state.update(rows, groups, arg, ranks.as_deref(), weight),
+                _ if agg.computed.is_some() => {
+                    if let Some(compute) = &agg.computed {
+                        state.update_computed(groups, &compute.eval(values, rows), weight);
+                    }
+                }
+                _ => {
+                    let by = agg.by.map(|b| &values[b]);
+                    state.update(rows, groups, arg, by, ranks, weight);
+                }
             }
         }
     }
@@ -2368,7 +2521,7 @@ impl Prepared<'_> {
         key
     }
 
-    fn merge(&self, mut a: Partial, mut b: Partial, ranks: &[Option<Vec<u32>>]) -> Partial {
+    fn merge(&self, mut a: Partial, mut b: Partial, ranks: &[Ranks]) -> Partial {
         if self.dense.is_some() {
             // a group no row of `b` touched has nothing to merge (one pass
             // only adds rows or only removes them, so touched ⇔ rows ≠ 0)
@@ -2376,7 +2529,7 @@ impl Prepared<'_> {
                 if *rows != 0 {
                     a.rows[group] += rows;
                     for ((into, from), ranks) in a.states.iter_mut().zip(&mut b.states).zip(ranks) {
-                        into.merge(group, from, group, ranks.as_deref());
+                        into.merge(group, from, group, ranks);
                     }
                 }
             }
@@ -2397,7 +2550,7 @@ impl Prepared<'_> {
             };
             a.rows[target] += b.rows[group];
             for ((into, from), ranks) in a.states.iter_mut().zip(&mut b.states).zip(ranks) {
-                into.merge(target, from, group, ranks.as_deref());
+                into.merge(target, from, group, ranks);
             }
         }
         a
@@ -2599,38 +2752,44 @@ impl Prepared<'_> {
         })
     }
 
-    /// Value ranks for MIN/MAX over dictionary codes, per aggregate.
-    fn ranks(&self) -> Vec<Option<Vec<u32>>> {
+    /// Value ranks, per aggregate, for those that compare dictionary codes.
+    fn ranks(&self) -> Vec<Ranks> {
         self.aggs
             .iter()
-            .map(|agg| {
-                if !matches!(agg.func, AggFunc::Min | AggFunc::Max) {
-                    return None;
-                }
-                let read = &self.reads[agg.arg?];
-                if read.kind != Kind::Codes {
-                    return None;
-                }
-                let sorted = match &read.derived {
-                    Some(derived) => {
-                        let mut codes: Vec<u32> =
-                            (1..u32::try_from(derived.values.len()).unwrap_or(u32::MAX)).collect();
-                        codes.sort_by(|a, b| {
-                            derived.values[*a as usize].sort_cmp(&derived.values[*b as usize])
-                        });
-                        codes
-                    }
-                    None => read
-                        .dict?
-                        .sorted_codes(read.layout.column_type == ColumnType::Float64),
-                };
-                let mut ranks = vec![0u32; sorted.iter().max().map_or(0, |m| *m as usize) + 1];
-                for (rank, code) in sorted.iter().enumerate() {
-                    ranks[*code as usize] = u32::try_from(rank + 1).unwrap_or(u32::MAX);
-                }
-                Some(ranks)
+            .map(|agg| match agg.func {
+                AggFunc::Min | AggFunc::Max | AggFunc::ArgMax | AggFunc::ArgMin => Ranks {
+                    arg: agg.arg.and_then(|read| self.ranks_of(read)),
+                    by: agg.by.and_then(|read| self.ranks_of(read)),
+                },
+                _ => Ranks::default(),
             })
             .collect()
+    }
+
+    /// The rank of every code of a dictionary-coded read, by value.
+    fn ranks_of(&self, read: usize) -> Option<Vec<u32>> {
+        let read = &self.reads[read];
+        if read.kind != Kind::Codes {
+            return None;
+        }
+        let sorted = match &read.derived {
+            Some(derived) => {
+                let mut codes: Vec<u32> =
+                    (1..u32::try_from(derived.values.len()).unwrap_or(u32::MAX)).collect();
+                codes.sort_by(|a, b| {
+                    derived.values[*a as usize].sort_cmp(&derived.values[*b as usize])
+                });
+                codes
+            }
+            None => read
+                .dict?
+                .sorted_codes(read.layout.column_type == ColumnType::Float64),
+        };
+        let mut ranks = vec![0u32; sorted.iter().max().map_or(0, |m| *m as usize) + 1];
+        for (rank, code) in sorted.iter().enumerate() {
+            ranks[*code as usize] = u32::try_from(rank + 1).unwrap_or(u32::MAX);
+        }
+        Some(ranks)
     }
 
     /// The answer: (dimension values, aggregate values) per group. With a
@@ -2893,6 +3052,7 @@ columns:
   at: { type: timestamp, nullable: true }
   day: { type: date }
   n: { type: int64 }
+  price: { type: 'decimal(10,2)' }
 ";
     const MODEL: &str = r#"version: "0.2.0"
 name: events
@@ -2901,15 +3061,23 @@ datasets:
     source: events
 metrics:
   - name: total
-    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "SUM(events.n)" }] }
+    expression: { dialects: [{ dialect: OSSIE_SQL_2026, expression: "$EXPRESSION" }] }
 "#;
 
     /// Two sealed segments of three morsels, a row a day from 2026-01-01,
     /// and a chunk not sealed yet.
     fn snapshot() -> Snapshot {
+        snapshot_of("SUM(events.n)")
+    }
+
+    /// [`snapshot`] with this as its metric.
+    fn snapshot_of(expression: &str) -> Snapshot {
         let (set, _) = ConfigSet::from_files(vec![
             ("tables/events.yaml".to_string(), EVENTS.to_string()),
-            ("model.ossie.yaml".to_string(), MODEL.to_string()),
+            (
+                "model.ossie.yaml".to_string(),
+                MODEL.replace("$EXPRESSION", expression),
+            ),
         ]);
         let model = match compile(&set, &Catalog::default()) {
             (Some(compiled), _) => Arc::new(compiled.model),
@@ -2926,7 +3094,9 @@ metrics:
                 .map(|i| {
                     let day = date_from_days(20454 + i32::try_from(i).unwrap_or(0));
                     let day = day.map(|d| d.to_string()).unwrap_or_default();
-                    format!(r#"{{"at": "{day}T00:00:00", "day": "{day}", "n": 1}}"#)
+                    format!(
+                        r#"{{"at": "{day}T00:00:00", "day": "{day}", "n": 1, "price": "1.50"}}"#
+                    )
                 })
                 .collect();
             let json = format!("[{}]", json.join(","));
@@ -3123,6 +3293,39 @@ metrics:
                     }
                 }
             }
+        }
+    }
+
+    /// The metrics this path was taught are planned on it, not left to the
+    /// general one (which gives the same answers, slowly).
+    #[test]
+    fn computed_and_arg_metrics_are_fast() {
+        for (expression, expected) in [
+            ("SUM(events.n * 2 + 1)", Scalar::Int(3 * 83)),
+            ("SUM(events.n * events.price)", Scalar::Decimal(12450, 2)),
+            ("AVG(events.price - events.n)", Scalar::Float(0.5)),
+            ("COUNT(events.n / 0)", Scalar::Int(0)),
+            ("ARG_MAX(events.n, events.at)", Scalar::Int(1)),
+            ("ARG_MIN(events.day, events.day)", Scalar::Date(20454)),
+        ] {
+            let snapshot = snapshot_of(expression);
+            let query = crate::Query {
+                metrics: vec![snapshot.model.metrics[0].id],
+                ..crate::Query::default()
+            };
+            let plan = match crate::plan::plan(&snapshot.model, &query, &|_, s| Ok(s.clone())) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{expression}: {e}"),
+            };
+            let Some(mut prepared) = prepare(&snapshot.model, &snapshot, &plan.anchors[0], None)
+            else {
+                panic!("the fast path should take {expression}");
+            };
+            let Some(table) = snapshot.table(plan.anchors[0].table) else {
+                panic!("no rows");
+            };
+            let answer = prepared.run(table, snapshot.epoch, None);
+            assert_eq!(answer[0].1[0], expected, "{expression}");
         }
     }
 

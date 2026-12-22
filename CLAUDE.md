@@ -285,7 +285,8 @@ change to `auth`, `listen` or `agents` is class `security`
   every value into a `Scalar` and evaluates expressions; slow, always right.
   `fast.rs` takes any anchor plan whose values are plain columns
   (dictionary codes, i64, f64) or derived fields over one dictionary column,
-  and whose aggregates are simple. It works on 16K-row morsels in parallel
+  and whose aggregates are simple, or over arithmetic
+  (`compute.rs`: `+ - * / %` a morsel at a time, with `eval`'s answers). It works on 16K-row morsels in parallel
   with branch-free selection vectors (about half the rows pass a typical
   selection, the worst case for a predicted branch), follows relationships
   through arrays indexed by foreign-key code (`scatter`/`follow`), tests
