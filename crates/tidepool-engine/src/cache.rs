@@ -18,6 +18,9 @@
 //!   segment contain a needle, a bitset per morsel filled the first time a
 //!   scan reads it. A needle that contains an earlier one searches only the
 //!   rows that one found.
+//! - **Morsel bounds**: the min and max of an integer column per morsel of
+//!   one segment, noted as a condition reads it, so the next range over a
+//!   column that rises with time skips what it can't match.
 //! - **Results**, per epoch: a selection toggled back is answered at once.
 
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use tidepool_expr::Expr;
 use tidepool_store::dict::DictSnapshot;
-use tidepool_store::store::{ColumnLayout, DictId, SegmentData, TableSnapshot};
+use tidepool_store::store::{ColumnLayout, DictId, SegmentData, SegmentView, TableSnapshot};
 
 use crate::derived::DerivedDict;
 use crate::text::Needle;
@@ -127,6 +130,45 @@ impl TextHits {
     }
 }
 
+/// Smallest and largest non-NULL value of an integer column per morsel of
+/// one segment, noted by the first scan that decodes the morsel whole. A
+/// morsel of NULLs only is [`Zone::Nulls`].
+pub(crate) struct Zones {
+    chunks: Box<[OnceLock<Zone>]>,
+}
+
+/// What one morsel of an integer column holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Zone {
+    Nulls,
+    /// Values from the first to the second, both held.
+    Between(i64, i64),
+}
+
+/// Segments' morsel bounds by (segment, column).
+type ZoneEntries = HashMap<(usize, usize), (Weak<SegmentData>, Arc<Zones>)>;
+
+impl Zones {
+    fn new(rows: usize) -> Self {
+        Self {
+            chunks: (0..rows.div_ceil(MORSEL))
+                .map(|_| OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// The bounds of the morsel from `start`, if they were noted.
+    pub(crate) fn get(&self, start: usize) -> Option<Zone> {
+        self.chunks.get(start / MORSEL)?.get().copied()
+    }
+
+    pub(crate) fn note(&self, start: usize, bounds: impl FnOnce() -> Zone) {
+        if let Some(chunk) = self.chunks.get(start / MORSEL) {
+            chunk.get_or_init(bounds);
+        }
+    }
+}
+
 /// Identifies a relationship map: the tables along the path (by identity),
 /// the foreign-key column of each hop, and the target column.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -170,6 +212,8 @@ struct Inner {
     texts: HashMap<TextKey, TextEntry>,
     maps: HashMap<MapKey, MapEntry>,
     joins: HashMap<(usize, usize), JoinEntry>,
+    /// Morsel bounds by (segment, column).
+    zones: ZoneEntries,
     /// Hierarchies' trees, by their table's identity.
     hierarchies: HashMap<usize, HierarchyEntry>,
     /// The general path's key indexes, by their table's identity.
@@ -369,6 +413,30 @@ impl Caches {
         column
     }
 
+    /// The morsel bounds of integer column `column`, per segment; empty
+    /// until scanned.
+    pub(crate) fn zones(&self, segments: &[SegmentView], column: usize) -> Vec<Arc<Zones>> {
+        let mut inner = self.lock();
+        segments
+            .iter()
+            .map(|view| {
+                let key = (address(&view.data), column);
+                if let Some((segment, zones)) = inner.zones.get(&key)
+                    && segment
+                        .upgrade()
+                        .is_some_and(|s| Arc::ptr_eq(&s, &view.data))
+                {
+                    return Arc::clone(zones);
+                }
+                let zones = Arc::new(Zones::new(view.data.rows as usize));
+                inner
+                    .zones
+                    .insert(key, (Arc::downgrade(&view.data), Arc::clone(&zones)));
+                zones
+            })
+            .collect()
+    }
+
     /// The hits of `needle` in column `column` of `segment`, empty until
     /// scanned; with the hits of the longest cached needle it contains.
     pub(crate) fn text(
@@ -429,6 +497,7 @@ impl Caches {
         inner
             .joins
             .retain(|_, e| e.segment.strong_count() > 0 && e.map.strong_count() > 0);
+        inner.zones.retain(|_, (s, _)| s.strong_count() > 0);
         inner.hierarchies.retain(|_, e| e.table.strong_count() > 0);
         inner.key_indexes.retain(|_, (t, _)| t.strong_count() > 0);
         inner.texts.retain(|_, e| e.segment.strong_count() > 0);

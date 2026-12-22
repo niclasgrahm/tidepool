@@ -425,6 +425,7 @@ to a background job is a later optimisation.
   - strings with plain encoding: arena + offsets
   - NULL bitmaps for nullable plain columns
 - **Zone maps per sealed segment:** min/max per numeric/time column, and min/max code plus a small code bitset (when cardinality is small) per dict column. Used to skip whole segments for selections.
+  - *As built (2026-12-21):* min/max per integer, time and code column (no code bitset). A condition on one of the anchor's own stored columns skips segments, and morsels within them: a scan that decodes a morsel whole for a range notes its min and max in the engine's cache, so the next range skips by them. Conditions through a relationship, on derived fields, on floats or on a time moved by `time_offset` skip nothing.
 - **Sealing:** when the chunks are full (see above), they are concatenated and compressed into one segment with min/max per integer and code column; in M5 the segment is also written to its file (§4.7).
 - **Upsert:** look up the key in `pk_index`.
   - If found, set the delete bit for the old row: in the tail via a tail delete bitmap, in a sealed segment via copy-on-write of that segment's delete bitmap, bumping its `version`.
