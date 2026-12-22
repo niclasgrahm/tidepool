@@ -659,3 +659,88 @@ fn the_writer_refuses_a_batch_with_too_many_new_values() {
     // and without a limit they go in
     assert_eq!(write(&rows, None).applied.written, 2);
 }
+
+#[test]
+fn retention_reads_dictionary_encoded_dates() {
+    // dates are dictionary-encoded unless the file says otherwise
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/retail/tidepool.yaml");
+    let project = std::fs::read_to_string(dir).unwrap_or_default();
+    let days = "name: days\nmode: append\nevent_time: day\nretention: 30d\ncolumns:\n  day: { type: date, nullable: true }\n  n: { type: int32 }\n";
+    let (set, _) = ConfigSet::from_files(vec![
+        ("tidepool.yaml".to_string(), project),
+        ("tables/days.yaml".to_string(), days.to_string()),
+    ]);
+    let model = match compile(&set, &Catalog::default()) {
+        (Some(compiled), _) => Arc::new(compiled.model),
+        (None, d) => panic!("the table should compile: {d:?}"),
+    };
+    let mut store = Store::with_seal_rows(model, 3);
+    for rows in [
+        // the newest day first, so codes aren't in the order of the days
+        r#"[{"day":"2026-09-30","n":1},{"day":"2026-09-29","n":2},{"day":"2020-01-01","n":3}]"#,
+        r#"[{"day":"2020-01-01","n":4},{"day":null,"n":5},{"day":"2020-01-02","n":6}]"#,
+        r#"[{"day":null,"n":7},{"day":null,"n":8},{"day":null,"n":9}]"#,
+    ] {
+        write(&mut store, "days", Op::Write, rows);
+        let _ = publish(&mut store);
+    }
+    let now = std::time::UNIX_EPOCH + std::time::Duration::from_hours(497_500); // 2026-10
+    // only the second segment is past the window whole; one without any
+    // time isn't known to be
+    assert_eq!(store.expire(now), 3);
+    assert_eq!(store.expire(now), 0);
+    let left: Vec<_> = rows(&publish(&mut store), "days", 10)
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect();
+    assert_eq!(left, [9, 8, 7, 3, 2, 1]);
+}
+
+#[test]
+fn epochs_are_published_while_the_queue_never_empties() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidepool_store::{WriterConfig, spawn};
+    let model = model();
+    let orders = table(&model, "orders");
+    let spec = model
+        .table_named("orders")
+        .unwrap_or_else(|| panic!("no orders"));
+    let (writer, _thread) = match spawn(
+        tidepool_store::ModelVersion::initial(Arc::clone(&model)),
+        WriterConfig {
+            epoch_interval: std::time::Duration::from_millis(5),
+            ..WriterConfig::default()
+        },
+    ) {
+        Ok(started) => started,
+        Err(err) => panic!("{err}"),
+    };
+    let body: Vec<String> = (0..200)
+        .map(|i| order_at(i, "2026-09-01T00:00:00Z"))
+        .collect();
+    let batch = json_array(
+        spec,
+        Shape::Rows,
+        format!("[{}]", body.join(",")).as_bytes(),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+    let stop = AtomicBool::new(false);
+    let published = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    // busy: the queue is full, which is the point
+                    let _ = writer.apply(orders, Op::Write, batch.clone(), None, None);
+                }
+            });
+        }
+        // let the queue fill, then count epochs under load
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let before = writer.snapshot().epoch;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let after = writer.snapshot().epoch;
+        stop.store(true, Ordering::Relaxed);
+        after - before
+    });
+    assert!(published >= 3, "{published} epochs in 400 ms of writes");
+}

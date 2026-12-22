@@ -372,14 +372,30 @@ impl Built {
 }
 
 /// What a build produced: the new dictionaries so far, and segments
-/// already rewritten (by table and the address of the old segment data).
+/// already rewritten.
 #[derive(Default)]
 pub struct Rebuilt {
     pub(crate) dicts: HashMap<DictId, Built>,
-    pub(crate) segments: HashMap<(TableId, usize), Arc<SegmentData>>,
+    /// By table and the address of the old segment data: (old, rewritten).
+    /// Holding the old one keeps its address from being reused by a segment
+    /// frozen while the build ran, which would then be given these rows.
+    segments: HashMap<(TableId, usize), (Arc<SegmentData>, Arc<SegmentData>)>,
 }
 
-pub(crate) fn address(data: &Arc<SegmentData>) -> usize {
+impl Rebuilt {
+    /// The rewritten form of `old`, if the build got to it.
+    pub(crate) fn take(
+        &mut self,
+        table: TableId,
+        old: &Arc<SegmentData>,
+    ) -> Option<Arc<SegmentData>> {
+        let (from, data) = self.segments.remove(&(table, address(old)))?;
+        debug_assert!(Arc::ptr_eq(&from, old), "an address held can't be reused");
+        Some(data)
+    }
+}
+
+fn address(data: &Arc<SegmentData>) -> usize {
     Arc::as_ptr(data) as usize
 }
 
@@ -638,9 +654,10 @@ pub fn build(migration: &Migration, snapshot: &Snapshot, progress: &AtomicU64) -
                 &mut rebuilt.dicts,
                 migration.generation,
             );
-            rebuilt
-                .segments
-                .insert((table.id, address(&view.data)), Arc::new(data));
+            rebuilt.segments.insert(
+                (table.id, address(&view.data)),
+                (Arc::clone(&view.data), Arc::new(data)),
+            );
             progress.fetch_add(u64::from(view.data.rows), Ordering::Relaxed);
         }
     }
