@@ -21,7 +21,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # 1.99, not stable: from 1.100 on, cargo lays out build directories in a
+      # way libduckdb-sys's build script can't find its download directory in.
+      # Back to stable once a `duckdb` release handles it.
+      - uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
