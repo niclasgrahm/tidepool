@@ -426,6 +426,7 @@ to a background job is a later optimisation.
   - NULL bitmaps for nullable plain columns
 - **Zone maps per sealed segment:** min/max per numeric/time column, and min/max code plus a small code bitset (when cardinality is small) per dict column. Used to skip whole segments for selections.
   - *As built (2026-12-21):* min/max per integer, time and code column (no code bitset). A condition on one of the anchor's own stored columns skips segments, and morsels within them: a scan that decodes a morsel whole for a range notes its min and max in the engine's cache, so the next range skips by them. Conditions through a relationship, on derived fields, on floats or on a time moved by `time_offset` skip nothing.
+- **Small and dead segments** (2026-12-22). Sealing takes in the sealed segments just before the chunks while each is less than twice what follows it, up to `seal_rows`: a table written a little at a time ends up in a few segments, and a row is rewritten once per doubling. A merge never spans more than a sixteenth of the table's retention, which drops whole segments (§4.6). A sealed segment with no rows left is let go at the first change after a snapshot showed it so (kept answers take rows out by reading them, §6.5); the last segment stays, because row ids go on from its end. Row ids never change, so live rows in a mostly dead segment keep all of it.
 - **Sealing:** when the chunks are full (see above), they are concatenated and compressed into one segment with min/max per integer and code column; in M5 the segment is also written to its file (§4.7).
 - **Upsert:** look up the key in `pk_index`.
   - If found, set the delete bit for the old row: in the tail via a tail delete bitmap, in a sealed segment via copy-on-write of that segment's delete bitmap, bumping its `version`.
@@ -1466,7 +1467,7 @@ Effort is in focused engineer-weeks and is rough. The frontend track can run in 
 2. ~~Exposure (§9.2, D15): credential-scoped idempotency keys, the `security` change class, scoped ingest credentials, listeners per surface with fail closed, public ingest grants with limits, server-filled columns~~ (done 2026-10-17)
 3. Late binding of dimension attributes (no fact rescans on dimension upserts)
 4. ~~Percentiles/median~~ (done 2026-11-08, §6.8 item 3); approximate distinct (now part of 19, §6.8)
-5. Segment compaction and dictionary compaction
+5. Segment compaction (dead segments are dropped and small ones merged since 2026-12-22, §4.4; rewriting mostly dead ones is still to do) and dictionary compaction
 6. Row-level deltas in frames for large tables
 7. Bookmarks and shareable selection URLs
 8. ~~Drag-and-drop dashboard builder~~ (done 2026-10-13: the dashboard editor, §10.2), visual relationship editor (writing YAML through the pipeline), then editors for the other config objects the same way

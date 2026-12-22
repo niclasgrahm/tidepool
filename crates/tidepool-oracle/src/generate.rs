@@ -1277,6 +1277,13 @@ pub fn data(rng: &mut Rng, schema: &Schema) -> Data {
                         gone.push(json!({ "key": live.remove(at).0 }));
                     }
                 }
+                // or a run of the oldest, as when rows expire: whole
+                // segments are left with none
+                if rng.chance(30) {
+                    let newest = rng.below(live.len().min(20) + 1);
+                    let oldest = live.len() - newest;
+                    gone.extend(live.drain(..oldest).map(|(key, _)| json!({ "key": key })));
+                }
                 if !gone.is_empty() {
                     data.writes.push(Write::Delete {
                         table: table.name.clone(),

@@ -184,7 +184,8 @@ One writer thread owns the `Store`; everything else reads immutable
 - **Segments** are immutable once published; deletes are a copy-on-write
   `RoaringBitmap` beside each one, and `version` changes whenever it does.
   Anything cached about a segment (M4) is keyed by its version.
-- **Row ids never change** (sealing keeps them), so the primary-key index
+- **Row ids never change** (sealing keeps them, merging small segments
+  too, and a segment dropped because every row was deleted leaves a gap), so the primary-key index
   points at rows forever. Primary-key columns are dictionary-encoded, which
   the model enforces, so a single-column key is a dense array by code.
 - **An upsert equal to the stored row is skipped**: not written, not
@@ -443,7 +444,9 @@ cache that outlives its data. The incremental oracle (`check_live`) goes
 further: writes go to Tidepool and DuckDB one at a time, and after every
 epoch a few live queries on one cached engine must equal DuckDB's cold
 answer as of that epoch. `f0` is sometimes keyed, so fact rows get
-rewritten and deleted after they were counted. A failure names the
+rewritten and deleted after they were counted. A second engine is asked
+only every few epochs, so it has to cope with segments that were merged or
+dropped since. A failure names the
 seed and the query: `TIDEPOOL_ORACLE_SEED=<n> cargo test -p tidepool-oracle`
 reproduces it. Debug builds use 13-row morsels so small data still splits
 segments. When you add a query feature, extend the generator so the oracle
