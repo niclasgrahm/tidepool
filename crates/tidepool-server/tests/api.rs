@@ -319,6 +319,75 @@ async fn hashed_assets_are_cached_forever() {
     );
 }
 
+/// An asset's status, headers and body for one `Accept-Encoding`.
+async fn asset(
+    state: &Arc<AppState>,
+    method: HttpMethod,
+    path: &str,
+    accept: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let headers: Vec<_> = accept.map(|a| ("accept-encoding", a)).into_iter().collect();
+    let reply = send(
+        Arc::clone(state),
+        request(method, path, &headers, axum::body::Body::empty()),
+    )
+    .await;
+    (reply.status, reply.headers, reply.body)
+}
+
+#[tokio::test]
+async fn an_asset_is_sent_as_the_variant_its_client_accepts() {
+    let dir = ui_dir();
+    for (name, contents) in [
+        ("app-1234.js.br", "brotli"),
+        ("app-1234.js.gz", "gzip"),
+        // no variants beside this one
+        ("logo-1.svg", "<svg/>"),
+        // and no file beside this variant
+        ("gone-1.js.br", "stale"),
+    ] {
+        if let Err(err) = std::fs::write(dir.path().join("assets").join(name), contents) {
+            panic!("writing {name}: {err}");
+        }
+    }
+    let state = state_with_ui(&dir);
+    let js = "/assets/app-1234.js";
+    let (_, plain, body) = asset(&state, HttpMethod::GET, js, None).await;
+    assert_eq!(body, b"console.log('hi')");
+    assert_eq!(plain.get("content-encoding"), None);
+    assert_eq!(plain["vary"], "accept-encoding");
+    for (accept, coding, sent) in [
+        ("gzip, deflate, br", "br", "brotli"),
+        ("gzip", "gzip", "gzip"),
+        ("br;q=0, gzip;q=0.5", "gzip", "gzip"),
+    ] {
+        for method in [HttpMethod::GET, HttpMethod::HEAD] {
+            let (status, mut headers, body) = asset(&state, method.clone(), js, Some(accept)).await;
+            assert_eq!(status, StatusCode::OK);
+            if method == HttpMethod::GET {
+                assert_eq!(body, sent.as_bytes(), "{accept}");
+            }
+            assert_eq!(headers["content-encoding"], coding, "{method} {accept}");
+            // otherwise the same answer: type, caching, CSP, CORS, Vary
+            headers.remove("content-encoding");
+            headers.remove("content-length");
+            let mut plain = plain.clone();
+            plain.remove("content-length");
+            assert_eq!(headers, plain, "{method} {accept}");
+        }
+    }
+    for accept in ["deflate", "br;q=0, gzip;q=0", "identity"] {
+        let (_, headers, body) = asset(&state, HttpMethod::GET, js, Some(accept)).await;
+        assert_eq!(body, b"console.log('hi')", "{accept}");
+        assert_eq!(headers.get("content-encoding"), None, "{accept}");
+    }
+    let (_, headers, body) = asset(&state, HttpMethod::GET, "/assets/logo-1.svg", Some("br")).await;
+    assert_eq!(body, b"<svg/>");
+    assert_eq!(headers.get("content-encoding"), None);
+    let (status, _, _) = asset(&state, HttpMethod::GET, "/assets/gone-1.js", Some("br")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn client_routes_get_the_app_and_missing_files_get_404() {
     let dir = ui_dir();

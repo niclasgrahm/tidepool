@@ -96,6 +96,7 @@ resolves names in expressions.)
 | `tidepool` | AGPL | the binary: CLI and wiring; crash and browser e2e tests | M0–M6 ✓ |
 | `tidepool-bench` | AGPL | load/latency harness (`just bench`, `bench-search`…, not in CI) | M2 ✓ (ingest) |
 | `tidepool-docsgen` | AGPL | the doc site's generated reference (`just docs`), and the tests that keep `website/` true | ✓ |
+| `tidepool-precompress` | AGPL | build tool trunk runs after a release build of the UI: a `.br` and `.gz` beside each asset | ✓ |
 | `frontend` (`tidepool-frontend`) | AGPL | the web UI: Leptos, client-side rendered, built by trunk | M6 ✓ / M7 ✓ |
 
 The licence split is enforced by `crates/tidepool/tests/licensing.rs`; see
@@ -492,7 +493,9 @@ written from `landing/`.
 `ui::serve`: unknown `/v1/...` is a JSON 404 (never the app), existing files
 are served with their content type, extension-less paths are client routes and
 get `index.html`, the rest is 404. Files under `assets/` are cached as
-immutable (bundlers hash those names); `index.html` is `no-cache`.
+immutable (bundlers hash those names); `index.html` is `no-cache`. A file
+with a `.br` or `.gz` beside it is sent as that when `Accept-Encoding`
+allows; a trunk hook (`tidepool-precompress`) makes them in release builds.
 
 The UI comes from one of three places: compiled in (`embed-assets` feature,
 off by default so `cargo check` never needs a frontend build), a directory

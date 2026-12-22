@@ -3,6 +3,13 @@ target = "index.html"
 dist = "dist"
 public_url = "/"
 
+# Release builds get a .br and a .gz beside each asset, for the server to send
+# (crates/tidepool-precompress; it does nothing in a debug build).
+[[hooks]]
+stage = "post_build"
+command = "cargo"
+command_arguments = ["run", "--quiet", "--release", "-p", "tidepool-precompress"]
+
 # `just dev`: trunk serves the app with hot reload and proxies the API to a
 # tidepool server running beside it.
 [serve]

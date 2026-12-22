@@ -82,3 +82,28 @@ async fn everything_the_index_references_is_embedded() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_wasm_bundle_is_embedded_compressed() {
+    let Some(assets) = ui::embedded() else {
+        panic!("built without the UI");
+    };
+    let (_, _, index) = get("/").await;
+    let Some(wasm) = index
+        .split(['"', '\''])
+        .filter_map(|s| s.strip_prefix('/'))
+        .find(|s| s.rsplit('.').next() == Some("wasm"))
+    else {
+        panic!("the index should reference the wasm bundle: {index}");
+    };
+    let size = |key: &str| {
+        assets
+            .get(key)
+            .map_or_else(|| panic!("{key} isn't embedded"), |bytes| bytes.len())
+    };
+    let raw = size(wasm);
+    for extension in ["br", "gz"] {
+        let packed = size(&format!("{wasm}.{extension}"));
+        assert!(packed * 2 < raw, "{extension}: {packed} of {raw} bytes");
+    }
+}
