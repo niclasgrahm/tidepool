@@ -826,24 +826,30 @@ fn retention_reads_dictionary_encoded_dates() {
 
 #[test]
 fn epochs_are_published_while_the_queue_never_empties() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tidepool_store::writer::QUEUE;
     use tidepool_store::{WriterConfig, spawn};
+    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(runtime) => runtime,
+        Err(err) => panic!("{err}"),
+    };
     let model = model();
     let orders = table(&model, "orders");
     let spec = model
         .table_named("orders")
         .unwrap_or_else(|| panic!("no orders"));
+    // an epoch is due after every burst, however fast the machine is
     let (writer, _thread) = match spawn(
         tidepool_store::ModelVersion::initial(Arc::clone(&model)),
         WriterConfig {
-            epoch_interval: std::time::Duration::from_millis(5),
+            epoch_interval: std::time::Duration::from_nanos(1),
             ..WriterConfig::default()
         },
     ) {
         Ok(started) => started,
         Err(err) => panic!("{err}"),
     };
-    let body: Vec<String> = (0..200)
+    let body: Vec<String> = (0..50)
         .map(|i| order_at(i, "2026-09-01T00:00:00Z"))
         .collect();
     let batch = json_array(
@@ -852,23 +858,29 @@ fn epochs_are_published_while_the_queue_never_empties() {
         format!("[{}]", body.join(",")).as_bytes(),
     )
     .unwrap_or_else(|r| panic!("{r:?}"));
-    let stop = AtomicBool::new(false);
-    let published = std::thread::scope(|scope| {
+    let queue = u64::try_from(QUEUE).unwrap_or(u64::MAX);
+    let bursts = 20;
+    let before = writer.snapshot().epoch;
+    let accepted = AtomicU64::new(0);
+    std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
+                while accepted.load(Ordering::Relaxed) < bursts * queue {
                     // busy: the queue is full, which is the point
-                    let _ = writer.apply(orders, Op::Write, batch.clone(), None, None);
+                    if writer
+                        .apply(orders, Op::Write, batch.clone(), None, None)
+                        .is_ok()
+                    {
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             });
         }
-        // let the queue fill, then count epochs under load
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let before = writer.snapshot().epoch;
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let after = writer.snapshot().epoch;
-        stop.store(true, Ordering::Relaxed);
-        after - before
     });
-    assert!(published >= 3, "{published} epochs in 400 ms of writes");
+    let after = runtime
+        .block_on(writer.publish())
+        .unwrap_or_else(|_| panic!("stopped"));
+    // a burst is at most a full queue, and an epoch goes between two of them
+    let published = after - before;
+    assert!(published >= bursts, "{published} epochs in {bursts} bursts");
 }
