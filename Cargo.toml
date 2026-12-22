@@ -12,6 +12,7 @@ members = [
     "crates/tidepool",
     "crates/tidepool-bench",
     "crates/tidepool-docsgen",
+    "crates/tidepool-precompress",
     "frontend",
 ]
 # spikes are throwaway experiments with their own toolchains; see CLAUDE.md

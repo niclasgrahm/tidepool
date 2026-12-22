@@ -96,6 +96,7 @@ resolves names in expressions.)
 | `tidepool` | AGPL | the binary: CLI and wiring; crash and browser e2e tests | M0–M6 ✓ |
 | `tidepool-bench` | AGPL | load/latency harness (`just bench`, `bench-search`…, not in CI) | M2 ✓ (ingest) |
 | `tidepool-docsgen` | AGPL | the doc site's generated reference (`just docs`), and the tests that keep `website/` true | ✓ |
+| `tidepool-precompress` | AGPL | build tool trunk runs after a release build of the UI: a `.br` and `.gz` beside each asset | ✓ |
 | `frontend` (`tidepool-frontend`) | AGPL | the web UI: Leptos, client-side rendered, built by trunk | M6 ✓ / M7 ✓ |
 
 The licence split is enforced by `crates/tidepool/tests/licensing.rs`; see
@@ -183,7 +184,8 @@ One writer thread owns the `Store`; everything else reads immutable
 - **Segments** are immutable once published; deletes are a copy-on-write
   `RoaringBitmap` beside each one, and `version` changes whenever it does.
   Anything cached about a segment (M4) is keyed by its version.
-- **Row ids never change** (sealing keeps them), so the primary-key index
+- **Row ids never change** (sealing keeps them, merging small segments
+  too, and a segment dropped because every row was deleted leaves a gap), so the primary-key index
   points at rows forever. Primary-key columns are dictionary-encoded, which
   the model enforces, so a single-column key is a dense array by code.
 - **An upsert equal to the stored row is skipped**: not written, not
@@ -284,12 +286,15 @@ change to `auth`, `listen` or `agents` is class `security`
   every value into a `Scalar` and evaluates expressions; slow, always right.
   `fast.rs` takes any anchor plan whose values are plain columns
   (dictionary codes, i64, f64) or derived fields over one dictionary column,
-  and whose aggregates are simple. It works on 16K-row morsels in parallel
+  and whose aggregates are simple, or over arithmetic
+  (`compute.rs`: `+ - * / %` a morsel at a time, with `eval`'s answers). It works on 16K-row morsels in parallel
   with branch-free selection vectors (about half the rows pass a typical
   selection, the worst case for a predicted branch), follows relationships
   through arrays indexed by foreign-key code (`scatter`/`follow`), tests
   dictionary conditions once per code, and uses dense group ids when every
-  dimension is a code. `COUNT(DISTINCT code)` sets bits in a group × code
+  dimension is a code. Otherwise groups are hashed keys, but looked up
+  once per *cell* of a morsel (`Cells`: a day of a month chart, say), not
+  per row. `COUNT(DISTINCT code)` sets bits in a group × code
   bitset: per thread when small, shared and bucketed by range when not, and
   with any dimension the counted key itself determines folded out
   (`Folded`). `prepare` returning `None` means "use the general path";
@@ -313,6 +318,13 @@ change to `auth`, `listen` or `agents` is class `security`
   materialized per anchor segment, in morsel chunks filled by the first scan
   that reads them), and answers per epoch. A new cache must key the same
   way, and get a planted-bug check against the oracle's history replay.
+
+- **Skipping** (`Prepared::skips`): a condition on one of the anchor's own
+  integer, time or dictionary columns rules out segments by the min and max
+  stored when they were sealed (`ColumnData::range`), and morsels by those a
+  scan noted (`cache::Zones`). `select` then leaves no rows, and `scan`
+  returns before decoding anything. A new kind of `Test` skips nothing until
+  `outside` knows it.
 
 - **Both ways** (`assoc.rs`, `filter_direction: both`): before planning,
   each anchor's selection gets one `Condition::Set` per relationship into a
@@ -366,7 +378,11 @@ change to `auth`, `listen` or `agents` is class `security`
   the deleted rows it accounted for. The next epoch scans only appended
   rows, and takes deleted ones back out when every aggregate can
   (count/sum/avg); otherwise, or when a related table changed, it
-  recomputes. Row ids never change, so sealing costs nothing here.
+  recomputes. "Changed" is what a counted row could see: a
+  relationship map that only says something new about keys the anchor's
+  dictionary didn't have yet (a new customer) keeps the answer
+  (`Map::agrees`), and the map itself is grown from the last one
+  (`Map::grown`). Row ids never change, so sealing costs nothing here.
 
 Over HTTP, `POST /v1/query` (`tidepool-server::query`) resolves the semantic
 layer's names (`dataset.field`, metric names, with did-you-mean errors),
@@ -428,7 +444,9 @@ cache that outlives its data. The incremental oracle (`check_live`) goes
 further: writes go to Tidepool and DuckDB one at a time, and after every
 epoch a few live queries on one cached engine must equal DuckDB's cold
 answer as of that epoch. `f0` is sometimes keyed, so fact rows get
-rewritten and deleted after they were counted. A failure names the
+rewritten and deleted after they were counted. A second engine is asked
+only every few epochs, so it has to cope with segments that were merged or
+dropped since. A failure names the
 seed and the query: `TIDEPOOL_ORACLE_SEED=<n> cargo test -p tidepool-oracle`
 reproduces it. Debug builds use 13-row morsels so small data still splits
 segments. When you add a query feature, extend the generator so the oracle
@@ -482,7 +500,9 @@ written from `landing/`.
 `ui::serve`: unknown `/v1/...` is a JSON 404 (never the app), existing files
 are served with their content type, extension-less paths are client routes and
 get `index.html`, the rest is 404. Files under `assets/` are cached as
-immutable (bundlers hash those names); `index.html` is `no-cache`.
+immutable (bundlers hash those names); `index.html` is `no-cache`. A file
+with a `.br` or `.gz` beside it is sent as that when `Accept-Encoding`
+allows; a trunk hook (`tidepool-precompress`) makes them in release builds.
 
 The UI comes from one of three places: compiled in (`embed-assets` feature,
 off by default so `cargo check` never needs a frontend build), a directory

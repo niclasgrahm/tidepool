@@ -471,6 +471,89 @@ fn many_small_chunks_are_sealed_together() {
     assert_eq!(rows(&snapshot, "orders", 1000).len(), MAX_CHUNKS + 1);
 }
 
+/// The segments of `name`, as (first row, rows, sealed).
+fn shape(snapshot: &Snapshot, name: &str) -> Vec<(u64, u32, bool)> {
+    snapshot
+        .table(table(&snapshot.model, name))
+        .map(|t| {
+            t.segments
+                .iter()
+                .map(|s| (s.data.start, s.data.rows, s.data.sealed))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_table_written_a_row_at_a_time_ends_up_in_few_segments() {
+    let mut store = Store::with_seal_rows(model(), 1000);
+    let mut most = 0;
+    for i in 0..500 {
+        let row = customer(&format!("c{i}"), "Nordics");
+        write(&mut store, "customers", Op::Write, &format!("[{row}]"));
+        let snapshot = publish(&mut store);
+        most = most.max(shape(&snapshot, "customers").len());
+    }
+    // one sealed segment per MAX_CHUNKS epochs would be over 70
+    assert!(most <= MAX_CHUNKS + 8, "{most} segments");
+    let snapshot = publish_after(&mut store);
+    assert_eq!(rows(&snapshot, "customers", 1000).len(), 500);
+    // merging kept row ids: the segments still meet end to end
+    let mut next = 0;
+    for (start, rows, _) in shape(&snapshot, "customers") {
+        assert_eq!(start, next);
+        next += u64::from(rows);
+    }
+}
+
+#[test]
+fn a_segment_with_no_rows_left_is_dropped_once_readers_saw_it_empty() {
+    let mut store = Store::with_seal_rows(model(), 2);
+    let both = |region: &str| format!("[{},{}]", customer("a", region), customer("b", region));
+    write(&mut store, "customers", Op::Write, &both("Nordics"));
+    let _ = publish(&mut store);
+    write(&mut store, "customers", Op::Write, &both("DACH"));
+    let seen = publish(&mut store);
+    // both rows of the first are replaced: still there, for readers to
+    // take the rows out of what they keep
+    assert_eq!(shape(&seen, "customers"), [(0, 2, true), (2, 2, true)]);
+    write(&mut store, "customers", Op::Write, &both("Benelux"));
+    let next = publish(&mut store);
+    assert_eq!(shape(&next, "customers"), [(2, 2, true), (4, 2, true)]);
+    // rows are still found by key, and new ones still get new ids
+    write(
+        &mut store,
+        "customers",
+        Op::Delete,
+        r#"[{"customer_id":"a"}]"#,
+    );
+    let last = publish(&mut store);
+    assert_eq!(rows(&last, "customers", 10).len(), 1);
+}
+
+#[test]
+fn the_last_segment_stays_even_with_no_rows_left() {
+    let mut store = Store::with_seal_rows(model(), 2);
+    for pair in [["a", "b"], ["c", "d"]] {
+        let rows = pair.map(|id| customer(id, "Nordics")).join(",");
+        write(&mut store, "customers", Op::Write, &format!("[{rows}]"));
+        let _ = publish(&mut store);
+    }
+    let gone = |store: &mut Store, id: &str| {
+        let key = format!(r#"[{{"customer_id":"{id}"}}]"#);
+        write(store, "customers", Op::Delete, &key);
+    };
+    gone(&mut store, "c");
+    gone(&mut store, "d");
+    let _ = publish(&mut store);
+    gone(&mut store, "a");
+    // row ids go on from its end, also in a store restored from this
+    assert_eq!(
+        shape(&publish(&mut store), "customers"),
+        [(0, 2, true), (2, 2, true)]
+    );
+}
+
 #[test]
 fn joined_columns_share_one_dictionary() {
     let mut store = Store::new(model());
@@ -546,6 +629,51 @@ fn retention_drops_sealed_segments_older_than_the_window() {
     assert_eq!(snapshot.table(orders).map(|t| t.live_rows), Some(4));
     // nothing more to do the second time
     assert_eq!(store.expire(now), 0);
+}
+
+#[test]
+fn merging_never_spans_much_of_the_retention() {
+    // orders keep 730 days: a segment may be merged across 45 of them
+    let mut store = Store::with_seal_rows(model(), 1000);
+    let written = |store: &mut Store, from: u32, at: &str| {
+        let mut last = None;
+        for i in from..from + 40 {
+            write(
+                store,
+                "orders",
+                Op::Write,
+                &format!("[{}]", order_at(i, at)),
+            );
+            last = Some(publish(store));
+        }
+        last.unwrap_or_else(|| panic!("nothing written"))
+    };
+    let january = shape(&written(&mut store, 0, "2026-01-01T00:00:00Z"), "orders");
+    let snapshot = written(&mut store, 100, "2026-06-01T00:00:00Z");
+    let june = shape(&snapshot, "orders");
+    let orders = snapshot
+        .table(table(&snapshot.model, "orders"))
+        .unwrap_or_else(|| panic!("no orders"));
+    let column = orders
+        .layouts
+        .iter()
+        .position(|l| l.name == "ordered_at")
+        .unwrap_or_else(|| panic!("no ordered_at"));
+    // January's sealed rows were merged with each other, and only once
+    // (its last chunks seal together with June's first) with June's
+    assert!(january.len() <= MAX_CHUNKS + 6, "{january:?}");
+    assert!(june.len() <= MAX_CHUNKS + 12, "{june:?}");
+    let mixed = orders
+        .segments
+        .iter()
+        .filter(|s| s.data.sealed)
+        .filter(|s| s.data.columns[column].range().is_some_and(|(a, b)| a < b))
+        .map(|s| s.data.rows as usize)
+        .sum::<usize>();
+    assert!(
+        mixed <= MAX_CHUNKS + 1,
+        "{mixed} rows sealed across the gap"
+    );
 }
 
 #[test]
@@ -658,4 +786,89 @@ fn the_writer_refuses_a_batch_with_too_many_new_values() {
     assert_eq!(refused.applied.written, 0);
     // and without a limit they go in
     assert_eq!(write(&rows, None).applied.written, 2);
+}
+
+#[test]
+fn retention_reads_dictionary_encoded_dates() {
+    // dates are dictionary-encoded unless the file says otherwise
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/retail/tidepool.yaml");
+    let project = std::fs::read_to_string(dir).unwrap_or_default();
+    let days = "name: days\nmode: append\nevent_time: day\nretention: 30d\ncolumns:\n  day: { type: date, nullable: true }\n  n: { type: int32 }\n";
+    let (set, _) = ConfigSet::from_files(vec![
+        ("tidepool.yaml".to_string(), project),
+        ("tables/days.yaml".to_string(), days.to_string()),
+    ]);
+    let model = match compile(&set, &Catalog::default()) {
+        (Some(compiled), _) => Arc::new(compiled.model),
+        (None, d) => panic!("the table should compile: {d:?}"),
+    };
+    let mut store = Store::with_seal_rows(model, 3);
+    for rows in [
+        // the newest day first, so codes aren't in the order of the days
+        r#"[{"day":"2026-09-30","n":1},{"day":"2026-09-29","n":2},{"day":"2020-01-01","n":3}]"#,
+        r#"[{"day":"2020-01-01","n":4},{"day":null,"n":5},{"day":"2020-01-02","n":6}]"#,
+        r#"[{"day":null,"n":7},{"day":null,"n":8},{"day":null,"n":9}]"#,
+    ] {
+        write(&mut store, "days", Op::Write, rows);
+        let _ = publish(&mut store);
+    }
+    let now = std::time::UNIX_EPOCH + std::time::Duration::from_hours(497_500); // 2026-10
+    // only the second segment is past the window whole; one without any
+    // time isn't known to be
+    assert_eq!(store.expire(now), 3);
+    assert_eq!(store.expire(now), 0);
+    let left: Vec<_> = rows(&publish(&mut store), "days", 10)
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect();
+    assert_eq!(left, [9, 8, 7, 3, 2, 1]);
+}
+
+#[test]
+fn epochs_are_published_while_the_queue_never_empties() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidepool_store::{WriterConfig, spawn};
+    let model = model();
+    let orders = table(&model, "orders");
+    let spec = model
+        .table_named("orders")
+        .unwrap_or_else(|| panic!("no orders"));
+    let (writer, _thread) = match spawn(
+        tidepool_store::ModelVersion::initial(Arc::clone(&model)),
+        WriterConfig {
+            epoch_interval: std::time::Duration::from_millis(5),
+            ..WriterConfig::default()
+        },
+    ) {
+        Ok(started) => started,
+        Err(err) => panic!("{err}"),
+    };
+    let body: Vec<String> = (0..200)
+        .map(|i| order_at(i, "2026-09-01T00:00:00Z"))
+        .collect();
+    let batch = json_array(
+        spec,
+        Shape::Rows,
+        format!("[{}]", body.join(",")).as_bytes(),
+    )
+    .unwrap_or_else(|r| panic!("{r:?}"));
+    let stop = AtomicBool::new(false);
+    let published = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    // busy: the queue is full, which is the point
+                    let _ = writer.apply(orders, Op::Write, batch.clone(), None, None);
+                }
+            });
+        }
+        // let the queue fill, then count epochs under load
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let before = writer.snapshot().epoch;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let after = writer.snapshot().epoch;
+        stop.store(true, Ordering::Relaxed);
+        after - before
+    });
+    assert!(published >= 3, "{published} epochs in 400 ms of writes");
 }
