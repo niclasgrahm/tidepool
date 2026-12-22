@@ -653,8 +653,15 @@ th.num button { text-align: right; }
 /* a value that changed with the last update */
 @media (prefers-reduced-motion: no-preference) {
   .fresh { animation: fresh 1.2s ease-out; }
+  .fresh.again { animation-name: fresh-again; }
 }
 @keyframes fresh {
+  from { background: color-mix(in srgb, var(--anemone) 22%, transparent); }
+  to { background: transparent; }
+}
+
+/* the same, under a name of its own: a new name starts the flash over */
+@keyframes fresh-again {
   from { background: color-mix(in srgb, var(--anemone) 22%, transparent); }
   to { background: transparent; }
 }

@@ -13,7 +13,8 @@ Each message is a JSON object with a `type`.
 2. The server sends `model`: the dashboards.
 3. The client sends `open_dashboard`.
 4. The server sends one `frame` at each epoch, with only what changed on the
-   dashboard.
+   dashboard. If nothing changed, the frame is empty: what you show is correct
+   as of its `epoch`.
 
 When the model changes, the server sends `model` again.
 

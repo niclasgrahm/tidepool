@@ -236,6 +236,44 @@ async fn new_data_arrives_as_a_frame() {
 }
 
 #[tokio::test]
+async fn a_visual_is_sent_again_only_when_what_it_shows_changes() {
+    let (state, url) = server().await;
+    let mut socket = connect(&url).await;
+    say(
+        &mut socket,
+        json!({"type": "open_dashboard", "id": "sales"}),
+    )
+    .await;
+    let opened = next(&mut socket, "frame").await;
+    assert!(opened["visuals"].as_array().is_some_and(|v| v.len() > 1));
+
+    // a customer without orders: a value more in the region list, and no
+    // visual shows it
+    post(
+        &state,
+        "/v1/tables/customers/rows",
+        &json!([{"customer_id": "c3", "name": "Cy", "region": "east"}]),
+    )
+    .await;
+    let frame = next(&mut socket, "frame").await;
+    assert_eq!(frame["visuals"], json!([]), "{frame}");
+    assert_eq!(frame["filters"][0]["field"], "customers.region", "{frame}");
+
+    // a new name shows nowhere: an empty frame says the dashboard is as
+    // fresh as the new epoch
+    post(
+        &state,
+        "/v1/tables/customers/rows",
+        &json!([{"customer_id": "c3", "name": "Cyd", "region": "east"}]),
+    )
+    .await;
+    let empty = next(&mut socket, "frame").await;
+    assert_eq!(empty["visuals"], json!([]), "{empty}");
+    assert_eq!(empty["filters"], json!([]), "{empty}");
+    assert!(empty["epoch"].as_u64() > frame["epoch"].as_u64(), "{empty}");
+}
+
+#[tokio::test]
 async fn a_paused_session_gets_no_frames_until_it_resumes() {
     let (state, url) = server().await;
     let mut socket = connect(&url).await;
